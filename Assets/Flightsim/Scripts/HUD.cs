@@ -28,6 +28,7 @@ namespace LogisticCaptain
         private Text dataText;
         private Text navText;
         private Text missionText;
+        private Text splitText;
         private Text bannerText;
         private Text hintText;
         private Text helpText;
@@ -104,22 +105,43 @@ namespace LogisticCaptain
             horizonPivot.localRotation = Quaternion.Euler(0f, 0f, state.rollDeg);
             horizonGround.anchoredPosition = new Vector2(0f, -Mathf.Clamp(state.pitchDeg, -60f, 60f) * HorizonPixelsPerDegree);
 
-            // ---- Navigation ----
-            if (mission != null && mission.destPad != null && state.craftRoot != null)
+            // ---- Navigation and mission ----
+            if (mission != null && mission.Level != null && mission.destPad != null && state.craftRoot != null)
             {
-                Vector3 toDest = mission.currentObjective - state.craftRoot.position;
-                float bearing = Mathf.Repeat(Mathf.Atan2(toDest.x, toDest.z) * Mathf.Rad2Deg, 360f);
+                Vector3 toObjective = mission.currentObjective - state.craftRoot.position;
+                float bearing = Mathf.Repeat(Mathf.Atan2(toObjective.x, toObjective.z) * Mathf.Rad2Deg, 360f);
                 float rel = Mathf.DeltaAngle(state.headingDeg, bearing);
                 string arrow = Mathf.Abs(rel) <= 5f ? "^"
                              : rel < -90f ? "<<" : rel < 0f ? "<"
                              : rel > 90f ? ">>" : ">";
-                float km = mission.distanceToObjective / 1000f;
-                navText.text = $"DEST  {bearing:000}   {km:0.00} km   {arrow}";
+                float d = mission.distanceToObjective;
+                string dist = d >= 1000f ? (d / 1000f).ToString("0.00") + " km" : d.ToString("0") + " m";
+                navText.text = $"{mission.objectiveLabel}   {bearing:000}   {dist}   {arrow}";
 
+                LevelDefinition level = mission.Level;
+                float shownTime = mission.status == MissionManager.MissionStatus.Complete ? mission.finishTime : mission.elapsed;
                 sb.Length = 0;
-                sb.Append(FormatTime(mission.elapsed));
-                if (mission.bestTimeSec < float.MaxValue) sb.Append("\nBEST ").Append(FormatTime(mission.bestTimeSec));
+                sb.Append(level.name).Append("  (").Append(mission.LevelIndex + 1).Append('/').Append(mission.Levels.Count).Append(")\n");
+                sb.Append(FormatTime(shownTime)).Append('\n');
+                if (level.timeLimit > 0f) sb.Append("LIMIT ").Append(FormatTime(level.timeLimit)).Append('\n');
+                if (mission.GateCount > 0) sb.Append("GATES ").Append(mission.GatesPassed).Append('/').Append(mission.GateCount).Append('\n');
+                if (mission.bestTimeSec < float.MaxValue) sb.Append("PB    ").Append(FormatTime(mission.bestTimeSec)).Append('\n');
+                if (mission.ghostTime > 0f) sb.Append("GHOST ").Append(FormatTime(mission.ghostTime)).Append(' ').Append(mission.ghostName).Append('\n');
+                AppendMedal(level.goldTime, "GOLD  ");
                 missionText.text = sb.ToString();
+
+                if (mission.hasSplit && mission.splitAge < 4f)
+                {
+                    float delta = mission.splitDelta;
+                    splitText.text = (delta >= 0f ? "+" : "-") + Mathf.Abs(delta).ToString("0.00");
+                    Color c = delta > 0f ? new Color(1f, 0.35f, 0.3f) : new Color(0.4f, 1f, 0.5f);
+                    c.a = Mathf.Clamp01(4f - mission.splitAge);
+                    splitText.color = c;
+                }
+                else
+                {
+                    splitText.text = "";
+                }
             }
 
             UpdateBanner(cfg);
@@ -139,12 +161,22 @@ namespace LogisticCaptain
                 bannerColor = Color.red;
                 hint = "Press R to restart";
             }
+            else if (status == MissionManager.MissionStatus.Failed)
+            {
+                banner = mission.failReason;
+                bannerColor = Color.red;
+                hint = "Press R to restart";
+            }
             else if (status == MissionManager.MissionStatus.Complete)
             {
-                banner = "MISSION COMPLETE  " + FormatTime(mission.elapsed);
+                banner = "FINISH  " + FormatTime(mission.finishTime);
                 bannerColor = Good;
-                hint = (mission.lastLandingHard ? "Hard landing, " : "Touchdown ")
-                     + mission.lastTouchdownSpeed.ToString("0.0") + " m/s.  Press R to fly again";
+                sb.Length = 0;
+                if (mission.earnedMedal != Medal.None) sb.Append(mission.earnedMedal.ToString().ToUpperInvariant()).Append(" MEDAL   ");
+                if (mission.newPersonalBest) sb.Append("NEW PERSONAL BEST   ");
+                if (mission.lastLandingHard) sb.Append("hard landing ").Append(mission.lastTouchdownSpeed.ToString("0.0")).Append(" m/s   ");
+                sb.Append("R retry   N next level");
+                hint = sb.ToString();
             }
             else if (state.inAutorotation)
             {
@@ -173,11 +205,15 @@ namespace LogisticCaptain
             {
                 if (!state.engineOn) hint = "Engine off. Press K to start";
                 else if (state.rotorRPMFraction < 0.97f) hint = "Rotor spooling up...";
-                else hint = "Ready. Hold Left Shift to raise collective and lift off";
+                else hint = "Ready. Raise the collective to lift off: the clock starts when the skids leave the ground";
             }
-            else if (state.grounded && mission != null && mission.distanceToObjective > mission.arrivalRadius)
+            else if (state.grounded && mission != null && mission.GatesPassed < mission.GateCount)
             {
-                hint = "Landed away from the destination pad";
+                hint = "Down before all gates are cleared: fly the remaining gates, then land";
+            }
+            else if (state.grounded && mission != null && mission.distanceToFinish > mission.arrivalRadius)
+            {
+                hint = "Landed away from the finish pad";
             }
 
             bannerText.text = banner;
@@ -187,8 +223,15 @@ namespace LogisticCaptain
 
         private static string FormatTime(float seconds)
         {
-            int total = Mathf.Max(0, Mathf.FloorToInt(seconds));
-            return (total / 60).ToString("00") + ":" + (total % 60).ToString("00");
+            int hundredths = Mathf.Max(0, Mathf.FloorToInt(seconds * 100f));
+            int minutes = hundredths / 6000;
+            int secs = hundredths / 100 % 60;
+            return minutes + ":" + secs.ToString("00") + "." + (hundredths % 100).ToString("00");
+        }
+
+        private void AppendMedal(float time, string label)
+        {
+            if (time > 0f) sb.Append(label).Append(FormatTime(time)).Append('\n');
         }
 
         private static void SetBar(RectTransform fill, float fraction)
@@ -240,7 +283,9 @@ namespace LogisticCaptain
             navText = MakeText("Nav", root, topCentre, topCentre, new Vector2(0f, -12f), new Vector2(520f, 30f), 22, TextAnchor.UpperCenter);
 
             // ---- Mission clock (top-right) ----
-            missionText = MakeText("Mission", root, topRight, topRight, new Vector2(-16f, -12f), new Vector2(220f, 60f), 22, TextAnchor.UpperRight);
+            missionText = MakeText("Mission", root, topRight, topRight, new Vector2(-16f, -12f), new Vector2(340f, 170f), 19, TextAnchor.UpperRight);
+            splitText = MakeText("Split", root, centre, centre, new Vector2(0f, 70f), new Vector2(300f, 44f), 36, TextAnchor.MiddleCenter);
+            splitText.fontStyle = FontStyle.Bold;
 
             // ---- Banner and hint (centre) ----
             bannerText = MakeText("Banner", root, centre, centre, new Vector2(0f, 150f), new Vector2(1000f, 50f), 34, TextAnchor.MiddleCenter);
@@ -260,9 +305,9 @@ namespace LogisticCaptain
             MakeImage("Dot", sky.rectTransform, centre, centre, Vector2.zero, new Vector2(5f, 5f), Amber);
 
             // ---- Controls reference (bottom-left) ----
-            Image help = MakeImage("HelpPanel", root, bottomLeft, bottomLeft, new Vector2(12f, 12f), new Vector2(330f, 196f), PanelColor);
+            Image help = MakeImage("HelpPanel", root, bottomLeft, bottomLeft, new Vector2(12f, 12f), new Vector2(330f, 214f), PanelColor);
             helpPanel = help.gameObject;
-            helpText = MakeText("Help", help.rectTransform, topLeft, topLeft, new Vector2(10f, -8f), new Vector2(314f, 184f), 14, TextAnchor.UpperLeft);
+            helpText = MakeText("Help", help.rectTransform, topLeft, topLeft, new Vector2(10f, -8f), new Vector2(314f, 202f), 14, TextAnchor.UpperLeft);
             helpText.text =
                 "W / S        cyclic forward / back\n" +
                 "A / D        cyclic left / right\n" +
@@ -271,7 +316,8 @@ namespace LogisticCaptain
                 "Mouse wheel  fine collective\n" +
                 "T            SAS mode (ATT / RATE)\n" +
                 "K            engine on / off\n" +
-                "R            restart\n" +
+                "R            restart level\n" +
+                "N / B        next / previous level\n" +
                 "H            hide this help";
         }
 

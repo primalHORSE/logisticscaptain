@@ -661,8 +661,9 @@ MonoBehaviour:
   padColorStart: {r: 0.1, g: 0.8, b: 0.2, a: 1}
   padColorDest: {r: 1, g: 0.85, b: 0.1, a: 1}
   beaconHeight: 250
-  arrivalRadius: 30
   settleTime: 1.5
+  settleSpeed: 0.5
+  ghostEnabled: 1
 --- !u!114 &623080309
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -694,6 +695,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 0650c090bae91d5e89bd7c3c43158205, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.TerrainGenerator
+  buildOnAwake: 0
   terrainSize: 8000
   heightResolution: 1025
   maxHillHeight: 240

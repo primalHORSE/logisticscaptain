@@ -48,6 +48,9 @@ namespace LogisticCaptain
 
         public FlightPhase Phase { get; private set; } = FlightPhase.Grounded;
         public Vector3 Velocity => vel;
+        /// <summary>Simulated (not render-interpolated) pose, for recording.</summary>
+        public Vector3 SimPosition => pos;
+        public Quaternion SimRotation => rot;
 
         private HelicopterConfig cfg;
 
@@ -103,9 +106,9 @@ namespace LogisticCaptain
 
         private void Start()
         {
-            // Terrain is built in TerrainGenerator.Awake (execution order -100), so
-            // ground heights are valid here.
-            Restart();
+            // With a MissionManager the level (terrain, spawn) is built in its Start,
+            // and it restarts the craft itself. Standalone, spawn on the origin pad.
+            if (MissionManager.Instance == null) Restart();
         }
 
         /// <summary>Puts the craft back on the origin pad: rotor stopped, engine starting.</summary>
@@ -120,8 +123,9 @@ namespace LogisticCaptain
             for (int i = 0; i < gearGripped.Length; i++) gearGripped[i] = false;
 
             Vector2 pad = TerrainGenerator.OriginPad;
+            float heading = MissionManager.Instance != null ? MissionManager.Instance.StartHeadingDeg : 0f;
             pos = new Vector3(pad.x, GroundHeight(pad.x, pad.y) + cfg.gearHeight + 0.02f, pad.y);
-            rot = Quaternion.identity;
+            rot = Quaternion.Euler(0f, heading, 0f);
             vel = Vector3.zero;
             omega = Vector3.zero;
             prevPos = pos;
@@ -196,6 +200,7 @@ namespace LogisticCaptain
                 Step(dt);
 
             if (Phase != FlightPhase.Crashed) CheckAirframeStrike();
+            if (Phase != FlightPhase.Crashed && ObstacleWorld.Count > 0) CheckObstacles();
             PublishState(tick);
         }
 
@@ -567,6 +572,27 @@ namespace LogisticCaptain
                 {
                     Crash("BLADE STRIKE", 1f);
                     return;
+                }
+            }
+        }
+
+        /// <summary>Airframe, skids and the rotor disc (sampled on two rings) must stay clear of obstacles.</summary>
+        private void CheckObstacles()
+        {
+            for (int i = 0; i < cfg.strikePoints.Length; i++)
+                if (ObstacleWorld.Overlaps(pos + rot * cfg.strikePoints[i])) { Crash("OBSTACLE", 1f); return; }
+            for (int i = 0; i < cfg.gearPoints.Length; i++)
+                if (ObstacleWorld.Overlaps(pos + rot * cfg.gearPoints[i])) { Crash("OBSTACLE", 1f); return; }
+
+            const int ringPoints = 16;
+            for (int ring = 0; ring < 2; ring++)
+            {
+                float radius = cfg.rotorRadius * (ring == 0 ? 0.95f : 0.5f);
+                for (int k = 0; k < ringPoints; k++)
+                {
+                    float ang = k * (2f * Mathf.PI / ringPoints);
+                    Vector3 local = new Vector3(Mathf.Cos(ang) * radius, cfg.hubHeight, Mathf.Sin(ang) * radius);
+                    if (ObstacleWorld.Overlaps(pos + rot * local)) { Crash("ROTOR STRIKE", 1f); return; }
                 }
             }
         }

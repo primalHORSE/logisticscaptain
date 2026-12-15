@@ -14,7 +14,8 @@ namespace LogisticCaptain
     ///   Mouse wheel            fine collective
     ///   T                      toggle SAS mode (attitude hold / rate command)
     ///   K                      engine master (shut down in flight to practise autorotation)
-    ///   R                      restart from the origin pad
+    ///   R                      restart the level
+    ///   N / B                  next / previous level
     ///
     /// Gamepad
     ///   Left stick             cyclic
@@ -78,7 +79,7 @@ namespace LogisticCaptain
             float dt = Time.unscaledDeltaTime;
 
             float analogPitch = 0f, analogRoll = 0f, analogPedal = 0f, collectiveRate = 0f;
-            bool toggleSas = false, toggleEngine = false, restart = false;
+            bool toggleSas = false, toggleEngine = false, restart = false, nextLevel = false, previousLevel = false;
             activeDeviceName = "Keyboard";
 
             // ---- Keyboard: held keys travel the stick, release re-centres it ----
@@ -99,6 +100,8 @@ namespace LogisticCaptain
                 toggleSas |= kb.tKey.wasPressedThisFrame;
                 toggleEngine |= kb.kKey.wasPressedThisFrame;
                 restart |= kb.rKey.wasPressedThisFrame;
+                nextLevel |= kb.nKey.wasPressedThisFrame;
+                previousLevel |= kb.bKey.wasPressedThisFrame;
             }
             keyPitch = TravelKey(keyPitch, pitchKey, dt);
             keyRoll = TravelKey(keyRoll, rollKey, dt);
@@ -147,6 +150,12 @@ namespace LogisticCaptain
             pedal = Mathf.Clamp(keyPedal + analogPedal, -1f, 1f);
             collective = Mathf.Clamp01(collective + Mathf.Clamp(collectiveRate, -1f, 1f) * collectiveLeverRate * dt);
 
+            if ((nextLevel || previousLevel) && MissionManager.Instance != null)
+            {
+                if (nextLevel) MissionManager.Instance.NextLevel();
+                else MissionManager.Instance.PreviousLevel();
+                return;
+            }
             if (restart)
             {
                 if (MissionManager.Instance != null) MissionManager.Instance.Restart();

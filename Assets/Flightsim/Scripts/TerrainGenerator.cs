@@ -17,6 +17,9 @@ namespace LogisticCaptain
     [DefaultExecutionOrder(-100)] // before the flight model and mission spawn on the terrain
     public class TerrainGenerator : MonoBehaviour
     {
+        [Tooltip("Build in Awake. Turn off when a MissionManager builds the terrain from a level file.")]
+        public bool buildOnAwake = true;
+
         [Header("Terrain size / resolution")]
         [Tooltip("Terrain size in metres (square).")]
         public float terrainSize = 8000f;
@@ -49,7 +52,7 @@ namespace LogisticCaptain
         private void Awake()
         {
             Instance = this;
-            BuildTerrain();
+            if (buildOnAwake) BuildTerrain();
         }
 
         private void OnDestroy()
@@ -209,7 +212,10 @@ namespace LogisticCaptain
         private TerrainLayer MakeTerrainLayer(string layerName, Color baseC, Color detailC, int seed)
         {
             var layer = new TerrainLayer();
-            layer.diffuseTexture = MakeNoiseTexture(layerName + "_base", baseC, detailC, seed, 256);
+            LogisticCaptain.Graphics.ProceduralTextures.MakeTerrainLayerTextures(
+                out Texture2D diffuse, out Texture2D normal, baseC, detailC, seed, 256);
+            layer.diffuseTexture = diffuse;
+            layer.normalMapTexture = normal;
             layer.tileSize = new Vector2(20f, 20f);
             return layer;
         }

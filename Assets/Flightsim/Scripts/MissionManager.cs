@@ -1,20 +1,22 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace LogisticCaptain
 {
     /// <summary>
-    /// A-to-B mission controller. Places the start and destination pads on the
-    /// terrain, times the flight from lift-off, and decides the outcome:
-    /// complete when the craft is settled on its skids inside the destination pad,
-    /// failed on a crash. Restart() puts everything back on the origin pad.
+    /// Runs a level: builds the world from a <see cref="LevelDefinition"/>, then judges
+    /// the run, TrackMania style. Start on pad A, lift off (the clock starts), fly the
+    /// gates in order, and come to rest on pad B. Crashing, or running out of time,
+    /// ends the attempt. Finishing earns a medal and, if it is your best, records a
+    /// ghost that races you next time.
     /// </summary>
     public class MissionManager : MonoBehaviour
     {
-        public enum MissionStatus { Preparing, InFlight, Crashed, Complete }
+        public enum MissionStatus { Preparing, InFlight, Crashed, Failed, Complete }
 
         public static MissionManager Instance { get; private set; }
 
-        [Header("Pads")]
+        [Header("Look")]
         public float padRadius = 14f;
         public Color padColorStart = new Color(0.1f, 0.8f, 0.2f, 1f);
         public Color padColorDest = new Color(1f, 0.85f, 0.1f, 1f);
@@ -22,41 +24,89 @@ namespace LogisticCaptain
         public float beaconHeight = 250f;
 
         [Header("Arrival")]
-        [Tooltip("The craft must come to rest within this distance of the destination pad centre.")]
-        public float arrivalRadius = 30f;
-        [Tooltip("Seconds the craft must sit still on the pad before the mission completes.")]
+        [Tooltip("Seconds the craft must sit still on the finish pad before the run counts.")]
         public float settleTime = 1.5f;
+        [Tooltip("Ground speed (m/s) below which the craft counts as stopped.")]
+        public float settleSpeed = 0.5f;
 
-        public MissionStatus status { get; private set; } = MissionStatus.Preparing;
+        [Header("Ghost")]
+        public bool ghostEnabled = true;
+
+        private const string LastLevelKey = "lc_last_level";
+
+        // ---- Level ----
+        public IReadOnlyList<LevelDefinition> Levels => levels;
+        public LevelDefinition Level { get; private set; }
+        public int LevelIndex { get; private set; }
         public Transform startPad { get; private set; }
         public Transform destPad { get; private set; }
-        public Vector3 currentObjective => destPad != null ? destPad.position : Vector3.zero;
-        public float distanceToObjective { get; private set; }
+        public float StartHeadingDeg => Level != null ? Level.startHeadingDeg : 0f;
+        public float arrivalRadius => Level != null ? Level.finishRadius : 30f;
+
+        // ---- Run state ----
+        public MissionStatus status { get; private set; } = MissionStatus.Preparing;
+        public string failReason { get; private set; } = "";
         public float elapsed { get; private set; }
-        public float bestTimeSec { get; private set; } = float.MaxValue;
+        public float finishTime { get; private set; }
+        public Medal earnedMedal { get; private set; }
+        public bool newPersonalBest { get; private set; }
         public float lastTouchdownSpeed { get; private set; }
         public bool lastLandingHard { get; private set; }
 
+        // ---- Progress ----
+        public int GateCount => gates.Count;
+        public int GatesPassed { get; private set; }
+        public Vector3 currentObjective { get; private set; }
+        public string objectiveLabel { get; private set; } = "";
+        public float distanceToObjective { get; private set; }  // horizontal, metres
+        public float distanceToFinish { get; private set; }
+
+        // ---- Records ----
+        public float bestTimeSec { get; private set; } = float.MaxValue;   // your personal best on this level
+        public float ghostTime => ghostPlayer != null && ghostPlayer.Data != null ? ghostPlayer.Data.finishTime : -1f;
+        public string ghostName => ghostPlayer != null && ghostPlayer.Data != null ? ghostPlayer.Data.playerName : "";
+        public bool hasSplit { get; private set; }
+        public float splitDelta { get; private set; }   // seconds versus the ghost at the last gate (+ = behind)
+        public float splitAge { get; private set; }
+
+        private readonly List<LevelDefinition> levels = new List<LevelDefinition>();
+        private readonly List<GateMarker> gates = new List<GateMarker>();
+        private readonly List<float> gateTimes = new List<float>();
+
         private FlightState state;
         private HelicopterFlightModel flightModel;
+        private GhostRecorder recorder;
+        private GhostPlayer ghostPlayer;
+        private Transform levelRoot;
+        private string levelHash = "";
+        private Vector3 prevCraftPos;
         private float settledFor;
+        private float settleStart;
 
         private void Awake()
         {
             Instance = this;
+            recorder = GetComponent<GhostRecorder>();
+            if (recorder == null) recorder = gameObject.AddComponent<GhostRecorder>();
+            ghostPlayer = GetComponent<GhostPlayer>();
+            if (ghostPlayer == null) ghostPlayer = gameObject.AddComponent<GhostPlayer>();
         }
 
         private void Start()
         {
             state = FlightState.Instance;
             flightModel = FindFirstObjectByType<HelicopterFlightModel>();
-            BuildPads();
-
             if (state != null)
             {
                 state.OnCrash += HandleCrash;
                 state.OnLanded += HandleLanded;
             }
+
+            levels.Clear();
+            levels.AddRange(LevelStorage.LoadAll());
+            string last = PlayerPrefs.GetString(LastLevelKey, "");
+            int start = Mathf.Max(0, levels.FindIndex(l => l.id == last));
+            LoadLevel(start);
         }
 
         private void OnDestroy()
@@ -66,86 +116,233 @@ namespace LogisticCaptain
                 state.OnCrash -= HandleCrash;
                 state.OnLanded -= HandleLanded;
             }
+            ObstacleWorld.Clear();
             if (Instance == this) Instance = null;
         }
 
-        private void BuildPads()
+        // ============================= LEVEL LOADING =============================
+
+        public void NextLevel() => LoadLevel(LevelIndex + 1);
+        public void PreviousLevel() => LoadLevel(LevelIndex - 1);
+
+        public void LoadLevel(int index)
         {
-            startPad = CreatePad("StartPad", TerrainGenerator.OriginPad, padColorStart, false);
-            destPad = CreatePad("DestPad", TerrainGenerator.DestPad, padColorDest, true);
+            if (levels.Count == 0) return;
+            LevelIndex = ((index % levels.Count) + levels.Count) % levels.Count;
+            Level = levels[LevelIndex];
+            levelHash = Level.GetContentHash();
+            PlayerPrefs.SetString(LastLevelKey, Level.id);
+            bestTimeSec = PlayerPrefs.HasKey(BestKey()) ? PlayerPrefs.GetFloat(BestKey()) : float.MaxValue;
+
+            BuildWorld();
+            RefreshGhost();
+            Restart();
+            Debug.Log($"[Mission] Loaded '{Level.name}' ({Level.id}), {gates.Count} gates, {ObstacleWorld.Count} obstacles.");
         }
 
-        private Transform CreatePad(string padName, Vector2 xz, Color color, bool withBeacon)
+        private void BuildWorld()
         {
-            float groundY = TerrainSampler.Instance != null ? TerrainSampler.Instance.SampleHeight(xz) : 0f;
+            if (levelRoot != null) Destroy(levelRoot.gameObject);
+            levelRoot = new GameObject("Level_" + Level.id).transform;
+            levelRoot.SetParent(transform, false);
+            gates.Clear();
 
-            // A thin disc lying just above the ground. Purely visual: the skids rest
-            // on the terrain underneath.
-            GameObject go = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-            go.name = padName;
-            go.transform.SetParent(transform, false);
-            go.transform.position = new Vector3(xz.x, groundY + 0.02f, xz.y);
-            go.transform.localScale = new Vector3(padRadius * 2f, 0.01f, padRadius * 2f);
-            RemoveCollider(go);
-            ApplyColor(go, color, false);
-
-            if (withBeacon && beaconHeight > 0f)
+            WindSampler wind = WindSampler.Instance;
+            if (wind != null)
             {
-                GameObject beacon = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-                beacon.name = padName + "_Beacon";
-                beacon.transform.SetParent(transform, false);
-                // Starts above rotor height so it cannot be mistaken for an obstacle on the pad.
-                beacon.transform.position = new Vector3(xz.x, groundY + 30f + beaconHeight * 0.5f, xz.y);
-                beacon.transform.localScale = new Vector3(8f, beaconHeight * 0.5f, 8f);
-                RemoveCollider(beacon);
-                ApplyColor(beacon, color, true);
+                wind.baseWind = Level.wind.baseWind;
+                wind.gustAmount = Level.wind.gustAmount;
+                wind.turbulence = Level.wind.turbulence;
             }
-            return go.transform;
-        }
 
-        private static void RemoveCollider(GameObject go)
-        {
-            Collider c = go.GetComponent<Collider>();
-            if (c != null) Destroy(c);
-        }
-
-        private static void ApplyColor(GameObject go, Color color, bool unlit)
-        {
-            Material mat = MaterialUtil.Create(unlit);
-            if (mat == null) return;
-            MaterialUtil.SetColor(mat, color);
-            var renderer = go.GetComponent<MeshRenderer>();
-            if (renderer != null)
+            TerrainGenerator generator = TerrainGenerator.Instance != null ? TerrainGenerator.Instance : FindFirstObjectByType<TerrainGenerator>();
+            if (generator != null)
             {
-                renderer.sharedMaterial = mat;
-                renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                LevelTerrain t = Level.terrain;
+                generator.terrainSize = t.size;
+                generator.heightResolution = t.heightResolution;
+                generator.maxHillHeight = t.maxHillHeight;
+                generator.noiseSeed = t.noiseSeed;
+                generator.octaves = t.octaves;
+                generator.baseFrequency = t.baseFrequency;
+                generator.persistence = t.persistence;
+                generator.ridgeBias = t.ridgeBias;
+                generator.plateHeight = t.plateHeight;
+                generator.plateRadius = t.plateRadius;
+                generator.plateBlendRadius = t.plateBlendRadius;
+                generator.originPlate = Level.start.ToVector2();
+                generator.destPlate = Level.finish.ToVector2();
+                generator.BuildTerrain();
             }
+
+            startPad = LevelBuilder.CreatePad("StartPad", Level.start, padRadius, padColorStart, 0f, levelRoot);
+            destPad = LevelBuilder.CreatePad("DestPad", Level.finish, padRadius, padColorDest, beaconHeight, levelRoot);
+            LevelBuilder.BuildObstacles(Level, levelRoot);
+            for (int i = 0; i < Level.gates.Count; i++)
+                gates.Add(LevelBuilder.CreateGate(Level.gates[i], i, levelRoot));
+        }
+
+        private string BestKey() => "lc_best_" + Level.id + "_" + levelHash;
+
+        private void RefreshGhost()
+        {
+            GhostData ghost = ghostEnabled ? GhostStorage.LoadFastest(Level.id, levelHash) : null;
+            ghostPlayer.SetGhost(ghost);
+        }
+
+        // ============================= RUN CONTROL =============================
+
+        [ContextMenu("Restart Mission")]
+        public void Restart()
+        {
+            if (Level == null) return;
+            recorder.Cancel();
+            status = MissionStatus.Preparing;
+            failReason = "";
+            elapsed = 0f;
+            finishTime = 0f;
+            settledFor = 0f;
+            earnedMedal = Medal.None;
+            newPersonalBest = false;
+            lastTouchdownSpeed = 0f;
+            lastLandingHard = false;
+            hasSplit = false;
+            splitAge = 0f;
+            GatesPassed = 0;
+            gateTimes.Clear();
+            RefreshObjective();
+
+            if (flightModel == null) flightModel = FindFirstObjectByType<HelicopterFlightModel>();
+            if (flightModel != null) flightModel.Restart();
+            if (state != null && state.craftRoot != null) prevCraftPos = state.craftRoot.position;
         }
 
         private void Update()
         {
-            if (state == null || state.craftRoot == null || destPad == null) return;
+            if (state == null || state.craftRoot == null || Level == null || destPad == null) return;
 
+            float dt = Time.deltaTime;
             Vector3 craft = state.craftRoot.position;
-            Vector3 dest = destPad.position;
-            distanceToObjective = new Vector2(craft.x - dest.x, craft.z - dest.z).magnitude;
+            if (hasSplit) splitAge += dt;
+
+            distanceToFinish = HorizontalDistance(craft, destPad.position);
+            distanceToObjective = HorizontalDistance(craft, currentObjective);
 
             switch (status)
             {
                 case MissionStatus.Preparing:
-                    // The clock starts at lift-off.
-                    if (!state.grounded && !state.crashed) status = MissionStatus.InFlight;
+                    // The clock starts once the skids have left the ground.
+                    if (!state.grounded && !state.crashed) StartRun(craft);
                     break;
-
                 case MissionStatus.InFlight:
-                    elapsed += Time.deltaTime;
-                    bool settled = state.grounded && !state.crashed
-                                && distanceToObjective <= arrivalRadius
-                                && state.groundSpeed < 0.5f;
-                    settledFor = settled ? settledFor + Time.deltaTime : 0f;
-                    if (settledFor >= settleTime) CompleteMission();
+                    TickRun(craft, dt);
                     break;
             }
+
+            prevCraftPos = craft;
+            ghostPlayer.Show(elapsed, status != MissionStatus.Preparing, craft);
+        }
+
+        private void StartRun(Vector3 craft)
+        {
+            status = MissionStatus.InFlight;
+            elapsed = 0f;
+            settledFor = 0f;
+            prevCraftPos = craft;
+            recorder.Begin(flightModel, state);
+        }
+
+        private void TickRun(Vector3 craft, float dt)
+        {
+            elapsed += dt;
+
+            if (GatesPassed < gates.Count && gates[GatesPassed].Crossed(prevCraftPos, craft))
+                PassGate();
+
+            if (Level.timeLimit > 0f && elapsed > Level.timeLimit)
+            {
+                Fail("TIME UP");
+                return;
+            }
+
+            bool resting = state.grounded && !state.crashed
+                        && distanceToFinish <= Level.finishRadius
+                        && state.groundSpeed < settleSpeed;
+            bool allGates = GatesPassed >= gates.Count;
+            if (resting && allGates)
+            {
+                if (settledFor <= 0f) settleStart = elapsed; // the moment the craft came to rest
+                settledFor += dt;
+                if (settledFor >= settleTime) Complete(settleStart);
+            }
+            else
+            {
+                settledFor = 0f;
+            }
+        }
+
+        private void PassGate()
+        {
+            int index = GatesPassed;
+            gateTimes.Add(elapsed);
+            GatesPassed++;
+
+            GhostData ghost = ghostPlayer.Data;
+            if (ghost != null && index < ghost.gateTimes.Length)
+            {
+                splitDelta = elapsed - ghost.gateTimes[index];
+                hasSplit = true;
+                splitAge = 0f;
+            }
+            RefreshObjective();
+        }
+
+        private void RefreshObjective()
+        {
+            for (int i = 0; i < gates.Count; i++)
+                gates[i].SetState(i < GatesPassed ? GateState.Passed : (i == GatesPassed ? GateState.Next : GateState.Pending));
+
+            if (GatesPassed < gates.Count)
+            {
+                currentObjective = gates[GatesPassed].Center;
+                objectiveLabel = "GATE " + (GatesPassed + 1) + "/" + gates.Count;
+            }
+            else
+            {
+                currentObjective = destPad != null ? destPad.position : Vector3.zero;
+                objectiveLabel = "LAND";
+            }
+        }
+
+        private void Complete(float time)
+        {
+            status = MissionStatus.Complete;
+            finishTime = time;
+            earnedMedal = Level.MedalFor(time);
+
+            if (time < bestTimeSec)
+            {
+                newPersonalBest = true;
+                bestTimeSec = time;
+                PlayerPrefs.SetFloat(BestKey(), time);
+                PlayerPrefs.Save();
+
+                GhostData data = recorder.Finish(Level.id, levelHash, GhostStorage.PlayerName, time, gateTimes);
+                GhostStorage.SavePersonalBest(data);
+                RefreshGhost();
+            }
+            else
+            {
+                recorder.Cancel();
+            }
+            Debug.Log($"[Mission] '{Level.name}' complete in {time:F2} s, medal {earnedMedal}{(newPersonalBest ? ", new personal best" : "")}.");
+        }
+
+        private void Fail(string reason)
+        {
+            status = MissionStatus.Failed;
+            failReason = reason;
+            recorder.Cancel();
         }
 
         private void HandleLanded(float closingSpeed)
@@ -156,26 +353,22 @@ namespace LogisticCaptain
 
         private void HandleCrash(float severity)
         {
-            if (status != MissionStatus.Complete) status = MissionStatus.Crashed;
+            if (status == MissionStatus.Complete) return;
+            status = MissionStatus.Crashed;
+            recorder.Cancel();
         }
 
-        private void CompleteMission()
+        private static float HorizontalDistance(Vector3 a, Vector3 b)
         {
-            status = MissionStatus.Complete;
-            bestTimeSec = Mathf.Min(bestTimeSec, elapsed);
-            Debug.Log($"[Mission] Complete in {elapsed:F1} s (best {bestTimeSec:F1} s), touchdown {lastTouchdownSpeed:F1} m/s.");
+            float dx = a.x - b.x, dz = a.z - b.z;
+            return Mathf.Sqrt(dx * dx + dz * dz);
         }
 
-        [ContextMenu("Restart Mission")]
-        public void Restart()
+        [ContextMenu("Rewrite Built-in Level Files")]
+        private void RewriteBuiltIns()
         {
-            elapsed = 0f;
-            settledFor = 0f;
-            lastTouchdownSpeed = 0f;
-            lastLandingHard = false;
-            status = MissionStatus.Preparing;
-            if (flightModel == null) flightModel = FindFirstObjectByType<HelicopterFlightModel>();
-            if (flightModel != null) flightModel.Restart();
+            LevelStorage.RewriteBuiltIns();
+            Debug.Log("[Mission] Built-in levels rewritten to " + LevelStorage.LevelsFolder);
         }
     }
 }

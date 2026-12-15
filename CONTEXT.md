@@ -1,12 +1,14 @@
 # Logistic Captain: project notes
 
-Unity 6000.3.0f1 (HDRP) helicopter sim. Fly from pad A (map centre) to pad B
-(3500, -3200) and land. Open `Assets/Flightsim/FlightTest.unity` and press Play.
+Unity 6000.3.0f1 (HDRP) helicopter sim, TrackMania style: each level is a JSON file
+(see `LEVELS.md`). Start on pad A, lift off (clock starts), fly the gates, land on pad B without
+crashing. Fastest runs are saved as ghosts that race you. Open `Assets/Flightsim/FlightTest.unity` and press Play.
 
 ## Controls
 W/S cyclic fwd/back, A/D cyclic left/right, Q/E pedals, Shift/Ctrl collective,
 mouse wheel fine collective, T SAS mode (attitude hold / rate command),
-K engine on/off (shut down in flight to practise autorotation), R restart, H help.
+K engine on/off (shut down in flight to practise autorotation), R restart level,
+N / B next / previous level, H help.
 Gamepad: left stick cyclic, right stick X pedals, triggers collective, Y SAS mode, Start restart.
 
 ## Architecture (`Assets/Flightsim/Scripts`, namespace `LogisticCaptain`)
@@ -20,18 +22,31 @@ Gamepad: left stick cyclic, right stick X pedals, triggers collective, Y SAS mod
 - `FlightState`: live data written by the flight model, read by HUD / camera / mission.
 - `TerrainGenerator` + `TerrainSampler`: one metre heightfield [z, x] feeds the rendered
   Terrain and the analytic ground sampler. No terrain collider.
-- `MissionManager`, `HUD`, `ChaseCamera`, `HelicopterVisual`, `WindSampler`, `FlightControls`, `MaterialUtil`.
+- `Level/`: `LevelDefinition` (JSON data, content hash), `BuiltInLevels`, `LevelStorage`
+  (persistentDataPath/Levels), `LevelBuilder` (pads, gates, obstacle visuals), `GateMarker`,
+  `ObstacleWorld` (analytic obstacle collision queried by the flight model), `Ghost.cs`
+  (GhostData file format, GhostStorage, GhostRecorder, GhostPlayer).
+- `MissionManager`: loads a level (builds terrain from its settings, pads, gates, obstacles),
+  runs the clock, gates, finish detection, medals, personal bests, ghost splits.
+  `TerrainGenerator.buildOnAwake` is off in the scene; the mission builds the terrain.
+- `HUD`, `ChaseCamera`, `HelicopterVisual`, `WindSampler`, `FlightControls`, `MaterialUtil`.
+- `Graphics/`: procedural art made in code, no imported assets. `ProceduralTextures` (panel
+  skin + sobel normal for the paint, span-wise blade skin with warning band, 4-octave tiling
+  noise for terrain layers), `HeliMeshes` (lathed fuselage/canopy, tapered boom, fin, airfoil
+  blade), `HeliMaterials` (HDRP paint / glass / emissive, degrades to URP or built-in),
+  `WorldGraphics` (runtime Global Volume: neutral tonemap, colour grade, bloom, vignette).
 
 Body axes: nose +Z, right +X, up +Y. Transform origin is the centre of gravity.
 
 ## Status
-Rewritten without access to the Unity editor: code was reviewed by hand and the dynamics were
-checked against a headless Python port (hover, gusts, pedal turns, VRS, autorotation, hard
-landings, slope parking, terrain impact). It has NOT been compiled or flown in Unity yet.
-First step next session: open the project, fix any compile errors, fly it.
+Compiles clean and flies: the flight-model rewrite was verified in play mode (stable hover) and
+committed (470bdd7). The graphics pass above is in and verified in play mode — painted panel
+skin, canopy glazing, blade warning bands, textured terrain splats with normal maps, post stack
+with bloom on the nav lights, zero console errors.
 
 ## Next
 - Tune feel in play (SAS gains, tail authority, gear damping) via the FlightState config.
-- HDRP look pass: Global Volume (exposure, bloom, AO), terrain detail, trees.
-- Audio (rotor, engine), landing pad lights, more missions.
-- Cleanup: `Assets/_Recovery/` (editor crash recovery scenes) and `Packages/manifest.json.bak-ai-conflict`.
+- Medal times in `BuiltInLevels` are placeholders: fly each level and set real ones.
+- Ghost is opaque unlit cyan; gate crossing tests the CG only; obstacles need >= 3 m thickness.
+- In-game level editor, online ghost sharing, audio (rotor, engine), pad lights.
+- Clean up: `Assets/_Recovery/` (editor crash recovery scenes) and `Packages/manifest.json.bak-ai-conflict`.
