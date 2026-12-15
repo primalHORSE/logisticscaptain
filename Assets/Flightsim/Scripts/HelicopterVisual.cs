@@ -3,190 +3,164 @@ using UnityEngine;
 namespace LogisticCaptain
 {
     /// <summary>
-    /// Builds a lightweight helicopter from primitives (fuselage, boom, tail fin,
-    /// main + tail rotors, skids) and spins the rotors from live FlightState rotor RPM.
-    /// Also drives a subtle blur via rotor material transparency at high RPM.
-    /// Attach to the helicopter root. Exposes mainRotor/tailRotor transforms that
-    /// the flight model uses for thrust direction visuals (read-only for physics).
+    /// Builds a simple helicopter from primitives (cabin, tail boom, fin, stabilizer,
+    /// skids, main and tail rotors) and animates the rotors from the live flight
+    /// state. Geometry is laid out around the centre of gravity at the local origin
+    /// and matches the dimensions in <see cref="HelicopterConfig"/>: hub height,
+    /// rotor radius, tail arm and skid positions.
     /// </summary>
     public class HelicopterVisual : MonoBehaviour
     {
-        [Header("Rotor spin")]
-        public float rotorVisualSpeedScale = 1f; // slows blade for readability
+        [Header("Rotor animation")]
+        [Tooltip("Blade spin at flight RPM, in degrees per second. Kept well below the real rate so the blades stay readable instead of strobing.")]
+        public float rotorVisualDegPerSec = 1100f;
         public bool spinVisuals = true;
 
-        [Header("Rotor disc (blur)")]
-        public GameObject mainRotorDisc;
-        public Color discColor = new Color(0.6f, 0.6f, 0.6f, 0.0f);
+        [Header("Colours")]
+        public Color bodyColor = new Color(0.15f, 0.35f, 0.75f);
+        public Color trimColor = new Color(0.12f, 0.12f, 0.13f);
+        public Color glassColor = new Color(0.05f, 0.08f, 0.12f);
 
         public Transform mainRotor { get; private set; }
         public Transform tailRotor { get; private set; }
 
         private FlightState state;
-        private Material[] discMats;
+        private Material bodyMat, trimMat, glassMat;
         private float spinAngle;
         private float tailSpinAngle;
 
         private void Awake()
         {
-            state = GetComponent<FlightState>() ?? FlightState.Instance;
-            if (state == null) state = gameObject.AddComponent<FlightState>();
-            BuildHeli();
-            WireState();
-        }
-
-        private void WireState()
-        {
+            state = GetComponent<FlightState>();
             if (state == null) state = FindFirstObjectByType<FlightState>();
-            if (state != null)
-            {
-                state.craftRoot = transform;
-                state.mainRotor = mainRotor;
-                state.tailRotor = tailRotor;
-            }
+            if (state == null) state = gameObject.AddComponent<FlightState>();
+
+            BuildHeli(state.config);
+
+            state.craftRoot = transform;
+            state.mainRotor = mainRotor;
+            state.tailRotor = tailRotor;
         }
 
-        private void BuildHeli()
+        private void BuildHeli(HelicopterConfig cfg)
         {
-            Color body = new Color(0.15f, 0.35f, 0.75f);
-            Color dark = new Color(0.12f, 0.12f, 0.13f);
+            bodyMat = MaterialUtil.Create(bodyColor);
+            trimMat = MaterialUtil.Create(trimColor);
+            glassMat = MaterialUtil.Create(glassColor);
 
-            // Cabin
-            GameObject cabin = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            cabin.name = "Cabin";
-            parentTo(cabin);
-            cabin.transform.localScale = new Vector3(1.6f, 1.5f, 3.0f);
-            cabin.transform.localPosition = new Vector3(0f, 0f, 0.4f);
-            SetColor(cabin, body);
-            Destroy(cabin.GetComponent<Collider>());
+            float tail = cfg.tailArm;
+            float skidX = Mathf.Abs(cfg.gearPoints.Length > 0 ? cfg.gearPoints[0].x : 1.05f);
+            float skidY = -cfg.gearHeight + 0.04f; // rail centre; its underside sits on the ground when parked
 
-            // Tail boom
-            GameObject boom = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-            boom.name = "Boom";
-            parentTo(boom);
-            boom.transform.localPosition = new Vector3(0f, 0.15f, -2.4f);
-            boom.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
-            boom.transform.localScale = new Vector3(0.35f, 2.2f, 0.35f);
-            SetColor(boom, body);
-            Destroy(boom.GetComponent<Collider>());
+            // Cabin and nose glazing
+            Part(PrimitiveType.Sphere, "Cabin", new Vector3(0f, -0.05f, 0.3f), Vector3.zero, new Vector3(1.8f, 1.7f, 4.2f), bodyMat);
+            Part(PrimitiveType.Sphere, "Canopy", new Vector3(0f, 0.12f, 1.05f), Vector3.zero, new Vector3(1.6f, 1.25f, 2.6f), glassMat);
+            // Engine cowling under the rotor
+            Part(PrimitiveType.Cube, "Cowling", new Vector3(0f, 0.72f, -0.5f), Vector3.zero, new Vector3(1.0f, 0.5f, 2.4f), bodyMat);
 
-            // Vertical fin + tail rotor mount
-            GameObject fin = GameObject.CreatePrimitive(PrimitiveType.Cube);
-            fin.name = "Fin";
-            parentTo(fin);
-            fin.transform.localPosition = new Vector3(0f, 0.6f, -4.4f);
-            fin.transform.localScale = new Vector3(0.15f, 1.4f, 0.7f);
-            SetColor(fin, body);
-            Destroy(fin.GetComponent<Collider>());
+            // Tail boom from the back of the cabin to the tail rotor (cylinder axis laid along Z)
+            float boomStart = -1.4f;
+            float boomLen = tail - 1.4f;
+            Part(PrimitiveType.Cylinder, "Boom", new Vector3(0f, 0.25f, boomStart - boomLen * 0.5f), new Vector3(90f, 0f, 0f),
+                 new Vector3(0.32f, boomLen * 0.5f, 0.32f), bodyMat);
+            Part(PrimitiveType.Cube, "Fin", new Vector3(0f, 0.75f, -tail), new Vector3(-20f, 0f, 0f), new Vector3(0.1f, 1.7f, 0.7f), bodyMat);
+            Part(PrimitiveType.Cube, "Stabilizer", new Vector3(0f, 0.25f, -cfg.stabilizerArm), Vector3.zero, new Vector3(2.2f, 0.06f, 0.5f), bodyMat);
 
-            // Skids (two rails + struts)
-            BuildSkid(-0.9f, dark);
-            BuildSkid(0.9f, dark);
-
-            // Main rotor mast + blades
-            GameObject mastHolder = new GameObject("MainRotorHub");
-            parentTo(mastHolder);
-            mastHolder.transform.localPosition = new Vector3(0f, 0.95f, 0.4f);
-            mainRotor = mastHolder.transform;
-            BuildRotorBlades(mainRotor, 5.15f, 4, dark);
-
-            // Tail rotor (spins on local X)
-            GameObject tailHolder = new GameObject("TailRotorHub");
-            parentTo(tailHolder);
-            tailHolder.transform.localPosition = new Vector3(0.12f, 0.6f, -4.5f);
-            tailRotor = tailHolder.transform;
-            BuildRotorBlades(tailRotor, 0.9f, 2, dark, onXAxis: true);
-
-            // Optional spin-blur disc (add a Quad that fades in with RPM)
-            if (mainRotorDisc == null)
+            // Skids: two rails with two struts each
+            for (int side = -1; side <= 1; side += 2)
             {
-                var disc = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-                disc.name = "RotorDisc";
-                parentTo(disc);
-                disc.transform.localPosition = mainRotor.localPosition;
-                disc.transform.localScale = new Vector3(5.15f * 2f, 0.02f, 5.15f * 2f);
-                var shader = Shader.Find("HDRP/Lit") ?? Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
-                var dm = disc.GetComponent<MeshRenderer>().sharedMaterial = shader != null ? new Material(shader) : null;
-                dm.color = discColor;
-                discMats = new[] { dm };
-                Destroy(disc.GetComponent<Collider>());
-                mainRotorDisc = disc;
+                float x = side * skidX;
+                Part(PrimitiveType.Cylinder, "Skid", new Vector3(x, skidY, 0.2f), new Vector3(90f, 0f, 0f), new Vector3(0.08f, 1.7f, 0.08f), trimMat);
+                for (int k = 0; k < 2; k++)
+                {
+                    float z = k == 0 ? -0.8f : 1.2f;
+                    // Strut leans from the cabin belly out to the rail.
+                    Vector3 top = new Vector3(side * 0.55f, -0.6f, z);
+                    Vector3 bottom = new Vector3(x, skidY, z);
+                    Strut("Strut", top, bottom, 0.06f, trimMat);
+                }
             }
+
+            // Main rotor: mast, hub and four blades
+            Part(PrimitiveType.Cylinder, "Mast", new Vector3(0f, (cfg.hubHeight + 0.9f) * 0.5f, 0f), Vector3.zero,
+                 new Vector3(0.14f, (cfg.hubHeight - 0.9f) * 0.5f + 0.05f, 0.14f), trimMat);
+            mainRotor = new GameObject("MainRotorHub").transform;
+            mainRotor.SetParent(transform, false);
+            mainRotor.localPosition = new Vector3(0f, cfg.hubHeight, 0f);
+            BuildBlades(mainRotor, cfg.rotorRadius, 4, 0.32f, false);
+
+            // Tail rotor on the left of the fin, spinning about the body X axis
+            tailRotor = new GameObject("TailRotorHub").transform;
+            tailRotor.SetParent(transform, false);
+            tailRotor.localPosition = new Vector3(-0.22f, 0.6f, -tail);
+            BuildBlades(tailRotor, 0.95f, 2, 0.16f, true);
         }
 
-        private void BuildSkid(float xOff, Color c)
+        private Transform Part(PrimitiveType type, string partName, Vector3 localPos, Vector3 localEuler, Vector3 localScale, Material mat)
         {
-            GameObject rail = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-            rail.name = "Skid";
-            parentTo(rail);
-            rail.transform.localPosition = new Vector3(xOff, -0.9f, 0.2f);
-            rail.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
-            rail.transform.localScale = new Vector3(0.07f, 1.6f, 0.07f);
-            SetColor(rail, c);
-            Destroy(rail.GetComponent<Collider>());
-
-            for (float z = -0.8f; z <= 0.8f; z += 1.6f)
-            {
-                GameObject strut = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-                strut.name = "Strut";
-                parentTo(strut);
-                strut.transform.localPosition = new Vector3(xOff * 0.6f, -0.45f, z);
-                strut.transform.localScale = new Vector3(0.05f, 0.5f, 0.05f);
-                SetColor(strut, c);
-                Destroy(strut.GetComponent<Collider>());
-            }
+            GameObject go = GameObject.CreatePrimitive(type);
+            go.name = partName;
+            Collider c = go.GetComponent<Collider>();
+            if (c != null) Destroy(c); // visuals only; ground contact is handled by the flight model
+            go.transform.SetParent(transform, false);
+            go.transform.localPosition = localPos;
+            go.transform.localRotation = Quaternion.Euler(localEuler);
+            go.transform.localScale = localScale;
+            if (mat != null) go.GetComponent<MeshRenderer>().sharedMaterial = mat;
+            return go.transform;
         }
 
-        private void BuildRotorBlades(Transform hub, float length, int count, Color c, bool onXAxis = false)
+        /// <summary>A thin cylinder between two local points.</summary>
+        private void Strut(string partName, Vector3 from, Vector3 to, float diameter, Material mat)
+        {
+            Transform t = Part(PrimitiveType.Cylinder, partName, (from + to) * 0.5f, Vector3.zero,
+                               new Vector3(diameter, (to - from).magnitude * 0.5f, diameter), mat);
+            t.localRotation = Quaternion.FromToRotation(Vector3.up, (to - from).normalized);
+        }
+
+        /// <summary>
+        /// Blades radiating from the hub. Main rotor blades lie in the hub's XZ plane
+        /// (hub spins about Y); tail rotor blades lie in its YZ plane (hub spins about X).
+        /// </summary>
+        private void BuildBlades(Transform hub, float radius, int count, float chord, bool tailRotorLayout)
         {
             for (int i = 0; i < count; i++)
             {
+                float angle = 360f / count * i;
+                Quaternion q = tailRotorLayout ? Quaternion.Euler(angle, 0f, 0f) : Quaternion.Euler(0f, angle, 0f);
+
                 GameObject blade = GameObject.CreatePrimitive(PrimitiveType.Cube);
                 blade.name = "Blade";
-                blade.transform.parent = hub;
-                blade.transform.localPosition = Vector3.zero;
-                blade.transform.localRotation = Quaternion.Euler(0f, (360f / count) * i, 0f);
-                blade.transform.localScale = new Vector3(0.18f, 0.05f, length * 2f);
-                // offset half the blade forward so it looks like it extends from hub
-                blade.transform.localPosition = (onXAxis ? Vector3.right : Vector3.forward) * (length * 0.5f);
-                SetColor(blade, c);
-                Destroy(blade.GetComponent<Collider>());
+                Collider c = blade.GetComponent<Collider>();
+                if (c != null) Destroy(c);
+                blade.transform.SetParent(hub, false);
+                blade.transform.localRotation = q;
+                blade.transform.localPosition = q * Vector3.forward * (radius * 0.5f); // root at the hub, tip at the radius
+                blade.transform.localScale = tailRotorLayout
+                    ? new Vector3(0.03f, chord, radius)
+                    : new Vector3(chord, 0.04f, radius);
+                if (trimMat != null) blade.GetComponent<MeshRenderer>().sharedMaterial = trimMat;
             }
-        }
-
-        private void parentTo(GameObject go) => go.transform.parent = transform;
-
-        private void SetColor(GameObject go, Color c)
-        {
-            var r = go.GetComponent<MeshRenderer>();
-            var shader = Shader.Find("HDRP/Lit") ?? Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
-            Material m = shader != null ? new Material(shader) : null;
-            if (m == null) return;
-            m.color = c;
-            r.sharedMaterial = m;
         }
 
         private void Update()
         {
-            KickWatch.Probe("HV.Update");
-            if (!spinVisuals) return;
-            float rpm = state != null ? state.rotorRPM : 0f;
-            float nominal = state != null && state.config != null ? state.config.rotorRPMNominal : 390f;
-            float radPerSec = rpm * Mathf.Deg2Rad * 6f; // *6 to visually slow blades
+            if (!spinVisuals || state == null) return;
 
-            spinAngle += radPerSec * Time.unscaledDeltaTime * rotorVisualSpeedScale;
-            if (mainRotor != null) mainRotor.localRotation = Quaternion.Euler(0f, spinAngle, 0f);
+            float rpmFrac = Mathf.Clamp(state.rotorRPMFraction, 0f, 1.3f);
+            float step = rpmFrac * rotorVisualDegPerSec * Time.deltaTime;
 
-            tailSpinAngle += radPerSec * 4.5f * Time.unscaledDeltaTime * rotorVisualSpeedScale;
-            if (tailRotor != null) tailRotor.localRotation = Quaternion.Euler(tailSpinAngle, 0f, 0f);
-
-            // Fade in the blur disc as RPM approaches nominal.
-            if (mainRotorDisc != null && discMats != null && discMats.Length > 0)
+            spinAngle = Mathf.Repeat(spinAngle + step, 360f);
+            if (mainRotor != null)
             {
-                float t = Mathf.Clamp01(rpm / Mathf.Max(1f, nominal));
-                Color c = discMats[0].color; c.a = t * 0.35f; discMats[0].color = c;
-                mainRotorDisc.transform.localPosition = mainRotor != null ? mainRotor.localPosition : mainRotorDisc.transform.localPosition;
+                // Tilt the disk with the cyclic, then spin the blades inside it.
+                // (+Z rotation banks left in Unity, hence the minus sign on roll.)
+                Quaternion tilt = Quaternion.Euler(state.diskPitchDeg, 0f, -state.diskRollDeg);
+                mainRotor.localRotation = tilt * Quaternion.Euler(0f, spinAngle, 0f);
             }
+
+            tailSpinAngle = Mathf.Repeat(tailSpinAngle + step * 2.5f, 360f);
+            if (tailRotor != null) tailRotor.localRotation = Quaternion.Euler(tailSpinAngle, 0f, 0f);
         }
     }
 }

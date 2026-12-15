@@ -1,703 +1,652 @@
-#define LS_TMPDEBUG
 using UnityEngine;
 
 namespace LogisticCaptain
 {
     /// <summary>
-    /// Helicopter flight model. Fixed-step, sub-stepped semi-implicit integration
-    /// of 6-DOF rigid body dynamics with:
-    ///  - turboshaft engine + governor (collective is the power lever)
-    ///  - rotor RPM / drivetrain energy dynamics (torque reaction)
-    ///  - thrust vector from tilted rotor disk (cyclic) with ground effect
-    ///  - vortex ring state, near-Vne soft limit, windmill braking
-    ///  - autorotation when the engine quits
-    ///  - tail surfaces for weathervaning and pendulum stability
-    ///  - tail rotor yaw authority (pedals) against main rotor reaction torque
-    ///  - skid gear springs, skidding friction, crash / safe-landing detection
-    /// Terrain is NOT a physical blocker: the craft uses an explicit gear/raycast
-    /// ground model, and its collider is a trigger (hard-hit detection only).
+    /// Helicopter flight model: a self-contained 6-DOF rigid-body simulation,
+    /// integrated with sub-stepped semi-implicit Euler at the physics rate.
+    ///
+    ///  - Main rotor: thrust from collective and RPM, applied at the hub along the
+    ///    tilted disk, so cyclic produces real pitch / roll moments (hub offset plus
+    ///    hub spring). Includes flapping lag, flapback, heave damping, ground effect,
+    ///    translational lift, vortex ring state and a soft never-exceed limit.
+    ///  - Drivetrain: torque-limited turboshaft with an RPM governor. Rotor speed is
+    ///    integrated from the torque balance, so an engine failure leads naturally
+    ///    into autorotation (descent drives the rotor, a flare recovers RPM).
+    ///  - Tail: tail rotor against main-rotor torque, vertical fin and horizontal
+    ///    stabilizer applied as forces at their arms.
+    ///  - SAS: attitude hold (stick commands attitude, hover assist, heading hold,
+    ///    turn coordination) or rate command (stick commands rotation rate).
+    ///  - Skid gear: four spring/damper contact points on the sampled terrain with
+    ///    static/kinetic friction, so the craft parks on slopes and can run on.
+    ///  - Crash detection: hard touchdown, rollover, airframe or blade strike.
+    ///
+    /// The model owns position, attitude and velocities itself. Unity physics is not
+    /// used (the Rigidbody, if present, is switched to kinematic); the transform is
+    /// interpolated between physics ticks for smooth rendering.
     /// </summary>
     [DefaultExecutionOrder(100)]
+    [DisallowMultipleComponent]
     public class HelicopterFlightModel : MonoBehaviour
     {
-        public enum FlightPhase { SpinningUp, Airborne, Grounded, Crashed }
+        public enum FlightPhase { Grounded, Airborne, Crashed }
+        public enum SasMode { AttitudeHold, RateCommand }
 
         [Header("References")]
         public FlightState state;
-        public HelicopterConfig cfg;
 
         [Header("Simulation")]
-        public int subSteps = 4;
+        [Range(1, 16)] public int physicsSubsteps = 8;
         public bool simEnabled = true;
+        public SasMode sasMode = SasMode.AttitudeHold;
 
-        // Pilot commands (written by FlightControls / autopilot)
-        public float collectiveCmd;      // 0..1
-        public float cyclicPitchCmd;     // +1 = forward cyc (nose down, fly forward)
-        public float cyclicRollCmd;      // +1 = roll right
-        public float pedalCmd;           // +1 = right pedal (nose right)
-        public bool engineMaster = true;
+        // Pilot commands, written by FlightControls (or an autopilot).
+        [System.NonSerialized] public float collectiveCmd;   // 0..1
+        [System.NonSerialized] public float cyclicPitchCmd;  // +1 = stick forward (nose down)
+        [System.NonSerialized] public float cyclicRollCmd;   // +1 = stick right
+        [System.NonSerialized] public float pedalCmd;        // +1 = right pedal (nose right)
 
-        public FlightPhase Phase { get; private set; } = FlightPhase.SpinningUp;
+        public FlightPhase Phase { get; private set; } = FlightPhase.Grounded;
+        public Vector3 Velocity => vel;
 
-        // ---- Debug recording (DevTools / stability analysis) ----
-        // When enabled, Step() stashes its last-substep force breakdown and
-        // FixedUpdate() appends one CSV-ish line per physics tick so a crash
-        // sequence can be inspected after the fact.
-        public bool recordDebugSamples;
-        [System.NonSerialized] public System.Text.StringBuilder DebugLog;
-        private Vector3 dbgForceW, dbgTorqueW, dbgWind;
-        // Force components (world) from the last substep, for divergence forensics
-        private Vector3 dbgThrustW, dbgDragW;
-        // Torque term contributions (world) from the last substep
-        private float dbgTailY, dbgFinY, dbgStabX, dbgDampX, dbgDampY, dbgDampZ, dbgLevelX, dbgLevelZ;
-        private float dbgDiskPitch, dbgDiskRoll, dbgWLocalX, dbgWLocalY, dbgWLocalZ;
+        private HelicopterConfig cfg;
 
-        public void ClearDebugLog()
-        {
-            if (DebugLog == null) DebugLog = new System.Text.StringBuilder();
-            else DebugLog.Clear();
-        }
+        // Rigid-body state (world space; position is the centre of gravity).
+        private Vector3 pos, vel, omega;
+        private Quaternion rot = Quaternion.identity;
+        private Vector3 prevPos;
+        private Quaternion prevRot = Quaternion.identity;
 
-        // Rotor state
-        private float rotorRPM;
-        private float diskPitchDeg;      // + = disk tilted forward
-        private float diskRollDeg;
-        private float powerKw;
-        private float tailRotorPitch;    // -1..1
+        // Rotor / engine
+        private float rotorOmega;       // rad/s
+        private float rotorTarget;      // rad/s, governor reference (ramped during start)
+        private float engineTorque;     // N*m at the rotor shaft
+        private float diskA1, diskB1;   // rad: disk tilt forward / right
+        private float tailCommand;      // -1..1
+        private bool engineRequested = true;
 
-        private Rigidbody rb;
-        private Vector3 airVel;
-        private Vector3 prevVelocity;
-        private float airTime;
-        private bool groundedThisStep;
-        private float crashCooldown;
-        private bool landingAnnounced;
-        private float gearYawBrakeY;   // world-yaw-rate brake torque accumulated by gear contact this step
+        // SAS integrators
+        private float sasIntPitch, sasIntRoll, sasIntYaw;
 
-        private const float FullCollectiveCt = 0.62f; // CurrentThrustCoefficient at 100% coll., nominal RPM
+        // Ground contact
+        private Vector3[] gearAnchors = new Vector3[0];
+        private bool[] gearGripped = new bool[0];
+        private int contactCount;
+        private float airTime, groundTime;
+        private float touchdownClosing;
+
+        // Per-tick bookkeeping
+        private Vector3 wind;
+        private Vector3 velAtTickStart;
+
+        // ============================= LIFECYCLE =============================
 
         private void Awake()
         {
-            if (state == null) state = FindObjectOfType<FlightState>();
-            if (cfg == null) cfg = state != null ? state.config : new HelicopterConfig();
-            rb = GetComponent<Rigidbody>();
-            if (state != null) state.body = rb; // mission & HUD read state.body.linearVelocity
-            rb.mass = cfg.mass;
-            rb.useGravity = false;               // gravity applied in integration
-            rb.angularDamping = 0f;
-            rb.linearDamping = 0f;
-            rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
-            rb.centerOfMass = cfg.cgOffset;
-            // Terrain contact is handled by the analytic gear model, so any collider
-            // on this body must not double-collide: use a disabled trigger proxy.
-            var proxy = GetComponent<SphereCollider>();
-            if (proxy == null) proxy = gameObject.AddComponent<SphereCollider>();
-            proxy.isTrigger = true;              // no physical resolution against terrain
-            proxy.enabled = false;               // physics handled analytically (gear/terrain raycasts)
+            if (state == null) state = GetComponent<FlightState>();
+            if (state == null) state = FindFirstObjectByType<FlightState>();
+            if (state == null) state = gameObject.AddComponent<FlightState>();
+            cfg = state.config;
 
-            rotorRPM = cfg.rotorRPMNominal * 0.05f; // starts cold; governor spools it up
-            powerKw = 0f;
-            Phase = FlightPhase.Grounded;
+            // The simulation integrates itself; keep Unity physics out of it.
+            var body = GetComponent<Rigidbody>();
+            if (body != null)
+            {
+                body.isKinematic = true;
+                body.useGravity = false;
+                body.interpolation = RigidbodyInterpolation.None;
+            }
+
+            pos = prevPos = transform.position;
+            rot = prevRot = transform.rotation;
         }
 
         private void Start()
         {
-            if (state == null) state = FindObjectOfType<FlightState>();
-            state.engineOn = true;
-            // Spawn on the origin landing pad. The terrain is built in Awake
-            // (TerrainGenerator has execution order -100), so it is ready here.
-            // Without this the craft simulates from wherever the scene left it
-            // (e.g. underground at the origin), and the gear model tumbles it
-            // before the pilot ever touches the controls.
+            // Terrain is built in TerrainGenerator.Awake (execution order -100), so
+            // ground heights are valid here.
             Restart();
         }
 
+        /// <summary>Puts the craft back on the origin pad: rotor stopped, engine starting.</summary>
         public void Restart()
         {
-            Vector2 pad = TerrainGenerator.OriginPad; // flattened origin pad (0,0)
-            float y = TerrainSampler.Instance != null
-                ? TerrainSampler.Instance.SampleHeight(pad) + cfg.gearHeight + 0.05f
-                : cfg.gearHeight + 0.05f;
-            transform.SetPositionAndRotation(new Vector3(pad.x, y, pad.y), Quaternion.identity);
-            rb.linearVelocity = Vector3.zero;
-            rb.angularVelocity = Vector3.zero;
-            rotorRPM = cfg.rotorRPMNominal * 0.05f;
-            powerKw = 0f;
-            diskPitchDeg = diskRollDeg = tailRotorPitch = 0f;
-            collectiveCmd = 0f; cyclicPitchCmd = 0f; cyclicRollCmd = 0f; pedalCmd = 0f;
-            engineMaster = true;
-            state.engineOn = true;
-            state.fuelKg = 260f;
-            state.vrsIntensity = 0f;
-            state.stallWarning = 1f;
-            crashCooldown = 1f;
+            cfg = state.config;
+            if (gearAnchors.Length != cfg.gearPoints.Length)
+            {
+                gearAnchors = new Vector3[cfg.gearPoints.Length];
+                gearGripped = new bool[cfg.gearPoints.Length];
+            }
+            for (int i = 0; i < gearGripped.Length; i++) gearGripped[i] = false;
+
+            Vector2 pad = TerrainGenerator.OriginPad;
+            pos = new Vector3(pad.x, GroundHeight(pad.x, pad.y) + cfg.gearHeight + 0.02f, pad.y);
+            rot = Quaternion.identity;
+            vel = Vector3.zero;
+            omega = Vector3.zero;
+            prevPos = pos;
+            prevRot = rot;
+            transform.SetPositionAndRotation(pos, rot);
+
+            rotorOmega = 0f;
+            rotorTarget = 0f;
+            engineTorque = 0f;
+            diskA1 = diskB1 = 0f;
+            tailCommand = 0f;
+            sasIntPitch = sasIntRoll = sasIntYaw = 0f;
+            collectiveCmd = cyclicPitchCmd = cyclicRollCmd = pedalCmd = 0f;
+            engineRequested = true;
+
+            contactCount = 0;
             airTime = 0f;
-            landingAnnounced = false;
-            Phase = GroundedPhase();
+            groundTime = 0f;
+            touchdownClosing = 0f;
+            velAtTickStart = Vector3.zero;
+            Phase = FlightPhase.Grounded;
+
+            state.engineOn = true;
+            state.fuelKg = cfg.fuelCapacityKg;
+            state.crashed = false;
+            state.crashReason = "";
+            state.vrsIntensity = 0f;
+            state.inAutorotation = false;
+            state.lowRotorRpm = false;
+            PublishState(Time.fixedDeltaTime);
+            state.NotifyRestart();
         }
 
-        private HelicopterFlightModel.FlightPhase GroundedPhase() => HelicopterFlightModel.FlightPhase.Grounded;
+        /// <summary>Engine master switch. Shutting down in flight means autorotation.</summary>
+        public void ToggleEngine()
+        {
+            if (Phase == FlightPhase.Crashed) return;
+            engineRequested = !engineRequested;
+        }
+
+        public void ToggleSasMode()
+        {
+            sasMode = sasMode == SasMode.AttitudeHold ? SasMode.RateCommand : SasMode.AttitudeHold;
+            sasIntPitch = sasIntRoll = 0f;
+        }
 
         private void FixedUpdate()
         {
             if (!simEnabled) return;
-            float dt = Time.fixedDeltaTime / subSteps;
-#if LS_TMPDEBUG
-            var _rbD = rb; var _vBefore = _rbD.linearVelocity; var _wBefore = _rbD.angularVelocity; var _pBefore = _rbD.position; var _t0 = Time.time;
-#endif
-            for (int i = 0; i < subSteps && Phase != FlightPhase.Crashed; i++)
+
+            prevPos = pos;
+            prevRot = rot;
+            velAtTickStart = vel;
+            float tick = Time.fixedDeltaTime;
+
+            if (Phase == FlightPhase.Crashed)
+            {
+                // Wreck: the rotor just winds down.
+                rotorOmega = Mathf.MoveTowards(rotorOmega, 0f, cfg.RotorOmegaNominal * 0.25f * tick);
+                PublishState(tick);
+                return;
+            }
+
+            float turb = 0f;
+            wind = WindSampler.Instance != null ? WindSampler.Instance.GetWind(pos, out turb) : Vector3.zero;
+            state.windAtCraft = wind;
+            state.turbulence = turb;
+
+            int n = Mathf.Clamp(physicsSubsteps, 1, 16);
+            float dt = tick / n;
+            for (int i = 0; i < n && Phase != FlightPhase.Crashed; i++)
                 Step(dt);
-#if LS_TMPDEBUG
-            if (Time.time < 2f)
-            {
-                System.IO.File.AppendAllText("/tmp/ls_eval/fixdbg.log", string.Format(
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    "FixedUpdate t={0:F3} dt={1:F4} sub={2} mass={3} I={4},{5},{6} vBefore=({7:F3},{8:F3},{9:F3}) vAfter=({10:F3},{11:F3},{12:F3}) dv=({13:F3},{14:F3},{15:F3}) wBefore=({16:F3},{17:F3},{18:F3}) wAfter=({19:F3},{20:F3},{21:F3}) dw=({22:F3},{23:F3},{24:F3}) posBefore=({25:F2},{26:F2},{27:F2}) posAfter=({28:F2},{29:F2},{30:F2})\n",
-                    Time.time, Time.fixedDeltaTime, subSteps, _rbD.mass, cfg.inertiaPitch, cfg.inertiaYaw, cfg.inertiaRoll,
-                    _vBefore.x, _vBefore.y, _vBefore.z, _rbD.linearVelocity.x, _rbD.linearVelocity.y, _rbD.linearVelocity.z,
-                    _rbD.linearVelocity.x - _vBefore.x, _rbD.linearVelocity.y - _vBefore.y, _rbD.linearVelocity.z - _vBefore.z,
-                    _wBefore.x, _wBefore.y, _wBefore.z, _rbD.angularVelocity.x, _rbD.angularVelocity.y, _rbD.angularVelocity.z,
-                    _rbD.angularVelocity.x - _wBefore.x, _rbD.angularVelocity.y - _wBefore.y, _rbD.angularVelocity.z - _wBefore.z,
-                    _pBefore.x, _pBefore.y, _pBefore.z, _rbD.position.x, _rbD.position.y, _rbD.position.z));
-            }
-#endif
-            KickWatch.Probe("FM.FixedUpdate");
-            if (recordDebugSamples && Phase != FlightPhase.Crashed)
-            {
-                if (DebugLog == null) DebugLog = new System.Text.StringBuilder();
-                var v = rb.linearVelocity;
-                var w = rb.angularVelocity;
-                var e = transform.localEulerAngles;
-                DebugLog.AppendLine(string.Format(
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    "t={0:F3} ph={1} pos={2:F1},{3:F1},{4:F1} agl={5:F1} vel={6:F2},{7:F2},{8:F2} rate={9:F3},{10:F3},{11:F3} eul={12:F1},{13:F1},{14:F1} wind={15:F2},{16:F2},{17:F2} frc={18:F0},{19:F0},{20:F0} trq={21:F0},{22:F0},{23:F0} vrs={24:F2} ias={25:F1} col={26:F2} rpm={27:F0} thr={28:F0},{29:F0},{30:F0} drg={31:F0},{32:F0},{33:F0} dsk={34:F1},{35:F1} wl={36:F3},{37:F3},{38:F3} tqp={39:F0},{40:F0},{41:F0},{42:F0},{43:F0},{44:F0},{45:F0},{46:F0} dly={47:F2},dcr={48:F2},dpd={49:F2}",
-                    Time.time, Phase, transform.position.x, transform.position.y, transform.position.z,
-                    state.altitudeAGL, v.x, v.y, v.z, w.x, w.y, w.z, e.x, e.z, e.y,
-                    dbgWind.x, dbgWind.y, dbgWind.z, dbgForceW.x, dbgForceW.y, dbgForceW.z,
-                    dbgTorqueW.x, dbgTorqueW.y, dbgTorqueW.z, state.vrsIntensity, state.ias, collectiveCmd, state.rotorRPM,
-                    dbgThrustW.x, dbgThrustW.y, dbgThrustW.z, dbgDragW.x, dbgDragW.y, dbgDragW.z,
-                    dbgDiskPitch, dbgDiskRoll, dbgWLocalX, dbgWLocalY, dbgWLocalZ,
-                    dbgTailY, dbgFinY, dbgStabX, dbgDampX, dbgDampY, dbgDampZ, dbgLevelX, dbgLevelZ,
-                    cyclicPitchCmd, cyclicRollCmd, pedalCmd));
-            }
-            PublishState();
+
+            if (Phase != FlightPhase.Crashed) CheckAirframeStrike();
+            PublishState(tick);
         }
 
-        // ============================= CORE INTEGRATION =============================
+        private void Update()
+        {
+            // Render between the last two physics states.
+            float alpha = Mathf.Clamp01((Time.time - Time.fixedTime) / Mathf.Max(Time.fixedDeltaTime, 1e-5f));
+            transform.SetPositionAndRotation(
+                Vector3.Lerp(prevPos, pos, alpha),
+                Quaternion.Slerp(prevRot, rot, alpha));
+        }
+
+        // ============================= CORE STEP =============================
 
         private void Step(float dt)
         {
-            if (crashCooldown > 0f) crashCooldown -= dt;
+            Quaternion inv = Quaternion.Inverse(rot);
+            float omegaNom = cfg.RotorOmegaNominal;
+            float rpmFrac = rotorOmega / omegaNom;
+            float rpm01 = Mathf.Clamp01(rpmFrac);
+            float rpmSq01 = Mathf.Clamp01(rpmFrac * rpmFrac);
 
-            UpdateEngine(dt);
-            UpdateCyclic(dt);
-            tailRotorPitch = Mathf.MoveTowards(tailRotorPitch, Mathf.Clamp(pedalCmd, -1f, 1f), dt * 5f);
-
-            Vector3 pos = transform.position;
             float rho = cfg.DensityAt(pos.y);
             float rhoRatio = rho / cfg.airDensitySeaLevel;
-            state.rotorRhoAir = rhoRatio;
 
-            float turb = 0f;
-            Vector3 wind = WindSampler.Instance != null ? WindSampler.Instance.GetWind(pos, out turb) : Vector3.zero;
-            state.turbulence = turb;
-            state.windAtCraft = wind;
-            airVel = rb.linearVelocity - wind;
-            state.airspeed = airVel;
-            state.ias = airVel.magnitude * Mathf.Sqrt(Mathf.Max(rhoRatio, 0.05f));
+            Vector3 airVel = vel - wind;
+            Vector3 vL = inv * airVel;      // body-frame air velocity
+            Vector3 wL = inv * omega;       // body-frame angular velocity
+            Vector3 up = rot * Vector3.up;
+            Vector3 fwd = rot * Vector3.forward;
+            Vector3 right = rot * Vector3.right;
 
-            // ---- Ground proximity / contact (analytic) ----
-            ComputeContactInfo(out float agl, out float sinkRate, out bool anyContact);
-            state.altitudeAGL = agl;
-            // NOTE: airTime is cleared only after ComputeGearForces below, so the
-            // touchdown verdict there can see how long the craft was airborne.
-            groundedThisStep = anyContact;
-            if (!anyContact)
-                airTime += dt;
+            float pitchDown = Mathf.Asin(Mathf.Clamp(-fwd.y, -1f, 1f));   // rad, + = nose down
+            float bankRight = Mathf.Atan2(-right.y, up.y);                // rad, + = right wing down
+            float hSpeed = Mathf.Sqrt(vL.x * vL.x + vL.z * vL.z);         // airspeed in the disk plane
+            bool grounded = contactCount > 0;
 
-            // Takeoff: clean lift-off (no contact) for a moment → Airborne
-            if (Phase != FlightPhase.Crashed && Phase != FlightPhase.Airborne && !anyContact && airTime > 1.5f)
+            // ---------------- Stability augmentation -> cyclic ----------------
+            float cycP = Mathf.Clamp(cyclicPitchCmd, -1f, 1f);
+            float cycR = Mathf.Clamp(cyclicRollCmd, -1f, 1f);
+            float uP, uR;
+            if (grounded)
             {
-                Phase = FlightPhase.Airborne;
-                landingAnnounced = false; // allow the next touchdown to announce
+                // On the skids the stick moves the disk directly, with reduced travel.
+                uP = cycP * 0.35f;
+                uR = cycR * 0.35f;
+                sasIntPitch = sasIntRoll = 0f;
             }
-
-            // ---- Forces ----
-            Vector3 thrustLocal = ComputeRotorThrust(rhoRatio, agl, sinkRate, out float vrs);
-            state.vrsIntensity = vrs;
-            state.inAutorotation = !state.engineOn && Phase != FlightPhase.Crashed && Phase != FlightPhase.Grounded;
-
-            Vector3 force = transform.rotation * thrustLocal;
-            force += Vector3.down * (cfg.mass * cfg.gravity);
-            force += ComputeAeroDrag(rho);
-            gearYawBrakeY = 0f;
-            if (anyContact) force += ComputeGearForces(dt);
-            if (anyContact) airTime = 0f;
-            force += SampleBuffetForce(vrs);
-
-            // ---- Torques ----
-            Vector3 torque = ComputeTailYawTorque();
-            torque += ComputeStabilityTorques(rho);
-            torque += SampleBuffetTorque(vrs);
-            torque.y += gearYawBrakeY; // skid friction against residual yaw while grounded
-
-            if (recordDebugSamples)
+            else if (sasMode == SasMode.AttitudeHold)
             {
-                dbgForceW = force;
-                dbgTorqueW = torque;
-                dbgWind = wind;
-                dbgThrustW = transform.rotation * thrustLocal;
-                dbgDragW = ComputeAeroDrag(rho); // logged again for decomposition; cheap
-                Vector3 wl = transform.InverseTransformDirection(rb.angularVelocity);
-                dbgDiskPitch = diskPitchDeg; dbgDiskRoll = diskRollDeg;
-                dbgWLocalX = wl.x; dbgWLocalY = wl.y; dbgWLocalZ = wl.z;
-            }
-
-            // ---- Semi-implicit Euler ----
-            prevVelocity = rb.linearVelocity;
-            // If this substep's force evaluation ended the flight (Crash anchored and
-            // zeroed the rigidbody), do not apply forces on top of the wreck.
-            if (Phase != FlightPhase.Crashed)
-            {
-                rb.linearVelocity += (force / cfg.mass) * dt;
-                // Unity axes: x = pitch, y = yaw, z = roll.
-                rb.angularVelocity += new Vector3(
-                    torque.x / cfg.inertiaPitch,
-                    torque.y / cfg.inertiaYaw,
-                    torque.z / cfg.inertiaRoll) * dt;
-                // Hard rate governor: protects the integrator from runaway states.
-                const float maxRate = 6f; // rad/s per axis
-                rb.angularVelocity = Vector3.ClampMagnitude(rb.angularVelocity, maxRate);
-            }
-        }
-
-        private void ComputeContactInfo(out float agl, out float sinkRate, out bool anyContact)
-        {
-            agl = -1f;
-            sinkRate = 0f;
-            anyContact = false;
-
-            if (TerrainSampler.Instance == null) return;
-
-            for (int i = 0; i < cfg.gearPoints.Length; i++)
-            {
-                Vector3 gp = transform.TransformPoint(cfg.gearPoints[i]);
-                float groundY = TerrainSampler.Instance.SampleHeight(gp.x, gp.z);
-                // Gear points are already the skid-tip contacts (local y = -gearHeight),
-                // so penetration is simply ground minus gear-point height. Adding
-                // gearHeight here as well double-counted it and buried the craft
-                // ~0.95 m in the ground at rest.
-                if (groundY - gp.y > 0f)
+                float targetPitch = cycP * cfg.sasMaxPitchDeg * Mathf.Deg2Rad;
+                float targetBank = cycR * cfg.sasMaxBankDeg * Mathf.Deg2Rad;
+                if (cfg.hoverAssist)
                 {
-                    anyContact = true;
-                    break;
+                    // Stick centred and slow: lean against ground-relative drift so the
+                    // craft settles into a hover instead of sliding away.
+                    Vector3 flatFwd = new Vector3(fwd.x, 0f, fwd.z);
+                    if (flatFwd.sqrMagnitude > 1e-6f)
+                    {
+                        flatFwd.Normalize();
+                        Vector3 flatRight = new Vector3(flatFwd.z, 0f, -flatFwd.x);
+                        float gF = Vector3.Dot(vel, flatFwd);
+                        float gR = Vector3.Dot(vel, flatRight);
+                        float gs = Mathf.Sqrt(gF * gF + gR * gR);
+                        float stick = Mathf.Max(Mathf.Abs(cycP), Mathf.Abs(cycR));
+                        float assist = (1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.05f, 0.3f, stick)))
+                                * (1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(10f, 18f, gs)));
+                        float lim = cfg.hoverAssistMaxDeg * Mathf.Deg2Rad;
+                        float kv = cfg.hoverAssistDegPerMs * Mathf.Deg2Rad;
+                        targetPitch += assist * Mathf.Clamp(-kv * gF, -lim, lim);
+                        targetBank += assist * Mathf.Clamp(-kv * gR, -lim, lim);
+                    }
                 }
-            }
-
-            Vector3 vAtCraft = rb.linearVelocity + Vector3.Cross(rb.angularVelocity, transform.position - rb.worldCenterOfMass);
-            sinkRate = Mathf.Max(0f, -Vector3.Dot(vAtCraft, Vector3.up));
-
-            if (!anyContact)
-            {
-                float groundH = TerrainSampler.Instance.SampleHeight(transform.position.x, transform.position.z);
-                agl = Mathf.Max(transform.position.y - (groundH + cfg.gearHeight), 0f);
+                float eP = targetPitch - pitchDown;
+                float eR = targetBank - bankRight;
+                sasIntPitch = Mathf.Clamp(sasIntPitch + eP * cfg.sasIntegralGain * dt, -0.6f, 0.6f);
+                sasIntRoll = Mathf.Clamp(sasIntRoll + eR * cfg.sasIntegralGain * dt, -0.6f, 0.6f);
+                uP = cfg.sasAttitudeGain * eP + sasIntPitch - cfg.sasRateGain * wL.x;
+                uR = cfg.sasAttitudeGain * eR + sasIntRoll + cfg.sasRateGain * wL.z;
             }
             else
             {
-                agl = 0f;
+                // Rate command: stick asks for a rotation rate, nothing levels the craft.
+                uP = cfg.sasRateGain * (cycP * cfg.rateCommandMax - wL.x) + cycP * 0.25f;
+                uR = cfg.sasRateGain * (cycR * cfg.rateCommandMax + wL.z) + cycR * 0.25f;
             }
-        }
+            uP = Mathf.Clamp(uP, -1f, 1f);
+            uR = Mathf.Clamp(uR, -1f, 1f);
 
-        // ============================= ENGINE / GOVERNOR =============================
+            // ---------------- Rotor disk tilt (flapping lag + flapback) ----------------
+            float auth = Mathf.Clamp01(rpmFrac * 1.1f);
+            float tiltMax = cfg.diskTiltMaxDeg * Mathf.Deg2Rad;
+            float flapback = cfg.flapbackDegPerMs * Mathf.Deg2Rad;
+            float a1Target = Mathf.Clamp((uP * tiltMax - flapback * vL.z) * auth, -tiltMax * 1.3f, tiltMax * 1.3f);
+            float b1Target = Mathf.Clamp((uR * tiltMax - flapback * vL.x) * auth, -tiltMax * 1.3f, tiltMax * 1.3f);
+            float lag = 1f - Mathf.Exp(-dt / Mathf.Max(cfg.diskResponseTime, 0.01f));
+            diskA1 += (a1Target - diskA1) * lag;
+            diskB1 += (b1Target - diskB1) * lag;
 
-        private void UpdateEngine(float dt)
-        {
-            float rotorOmega = rotorRPM * 2f * Mathf.PI / 60f;
-            float pRequired = ComputeRotorPowerDemand();
+            // ---------------- Main rotor thrust ----------------
+            float collective = Mathf.Clamp01(collectiveCmd);
+            float tMaxRho = cfg.MaxThrustAtDensity(rhoRatio);
+            float thrustFrac = cfg.flatPitchThrustFraction + (1f - cfg.flatPitchThrustFraction) * collective;
+            float tNominal = thrustFrac * tMaxRho;
+            float thrust = tNominal * rpmFrac * rpmFrac;
 
-            if (state.engineOn && Phase != FlightPhase.Crashed)
-            {
-                // Fuel burn, ~0.32 kg/MWh at cruise power
-                state.fuelKg = Mathf.Max(0f, state.fuelKg - powerKw * 0.32f * (dt / 3600f));
-                if (state.fuelKg <= 0f)
-                {
-                    state.engineOn = false;
-                    state.NotifyEngineFailure();
-                }
-            }
+            // Heave damping: flow up through the disk (climb) unloads the blades.
+            thrust -= cfg.heaveDamping * cfg.mass * rpmFrac * vL.y;
 
-            float engineRunning = state.engineOn && engineMaster && Phase != FlightPhase.Crashed ? 1f : 0f;
+            // Translational lift: clean air through the disk once moving.
+            thrust *= 1f + cfg.translationalLiftBonus * Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(4f, 22f, hSpeed));
 
-            float targetPower;
-            if (engineRunning < 0.5f)
-            {
-                targetPower = 0f;
-            }
-            else
-            {
-                // Governor: hold nominal RPM against aerodynamic load.
-                float rpmErr = (cfg.rotorRPMNominal - rotorRPM) / cfg.rotorRPMNominal;
-                float demand = pRequired * (1.02f + collectiveCmd * 0.15f) + rpmErr * cfg.engineMaxPower * 1000f * 0.5f;
-                targetPower = Mathf.Clamp(demand / 1000f, cfg.engineMaxPower * cfg.idlePowerFraction, cfg.engineMaxPower);
-            }
-
-            powerKw = Mathf.MoveTowards(powerKw, targetPower, cfg.engineMaxPower * cfg.engineSpoolRate * dt);
-            state.enginePowerKw = powerKw;
-
-            // Drivetrain energy balance: I*omega*omegaDot = P_engine*eta - P_aero
-            float pNet = engineRunning * powerKw * 1000f * 0.97f - pRequired;
-
-            // Autorotation: descending air through the disk drives the rotor back up
-            if (state.inAutorotation)
-            {
-                float sink = Mathf.Max(0f, -rb.linearVelocity.y);
-                pNet += sink * (0.4f + collectiveCmd) * pRequired * 1.2f;
-            }
-
-            if (rotorOmega > 1f)
-            {
-                float omegaDot = pNet / (cfg.rotorInertia * 9.8f * rotorOmega);
-                rotorRPM = Mathf.Clamp(rotorRPM + omegaDot * 60f / (2f * Mathf.PI) * dt, 0f, cfg.rotorRPMNominal * 1.3f);
-            }
-
-            state.rotorRPM = rotorRPM;
-            state.torqueNm = pRequired / Mathf.Max(rotorOmega, 1f) / 1000f; // kNm for display
-            float rpmFrac = rotorRPM / cfg.rotorRPMNominal;
-            state.stallWarning = Mathf.Clamp01((cfg.stallWarningRPM - rpmFrac) / 0.2f);
-        }
-
-        /// <summary>Aerodynamic shaft power the rotor must absorb (W).</summary>
-        private float ComputeRotorPowerDemand()
-        {
-            float rho = cfg.DensityAt(transform.position.y);
-            float rhoRatio = rho / cfg.airDensitySeaLevel;
-            float area = Mathf.PI * cfg.rotorRadius * cfg.rotorRadius;
-            float tipSpeed = cfg.rotorRadius * cfg.rotorRPMNominal * 2f * Mathf.PI / 60f;
-            float rpmFrac = Mathf.Clamp(rotorRPM / cfg.rotorRPMNominal, 0.05f, 1.3f);
-
-            float ct = CurrentThrustCoefficient();
-            float thrust = ct / FullCollectiveCt * cfg.maxThrust * rhoRatio * rpmFrac * rpmFrac;
-
-            // Induced power (momentum theory)
-            float inducedVel = Mathf.Sqrt(Mathf.Max(thrust, 0f) / (2f * rho * area));
-            float pInduced = thrust * inducedVel;
-
-            // Profile power (blade drag), grows rapidly with pitch and tip speed
-            float pProfile = cfg.rotorBladeDragCoef * rho * area * Mathf.Pow(tipSpeed, 3)
-                             * Mathf.Pow(rpmFrac, 3) * (0.45f + collectiveCmd * 2.4f);
-
-            return pInduced + pProfile;
-        }
-
-        /// <summary>Non-dimensional thrust coefficient from blade pitch (collective + RPM).
-        /// Normalized so 100% collective at nominal RPM equals exactly FullCollectiveCt.</summary>
-        private float CurrentThrustCoefficient()
-        {
-            float beta = 4f + collectiveCmd * 16f; // effective blade pitch, deg
-            float t = beta / 20f;                  // 0.2 at idle .. 1.0 at full collective
-            t *= Mathf.Pow(Mathf.Clamp(rotorRPM / cfg.rotorRPMNominal, 0f, 1.3f), 1.6f);
-            return t * FullCollectiveCt;
-        }
-
-        // ============================= ROTOR DISK (CYCLIC) =============================
-
-        private void UpdateCyclic(float dt)
-        {
-            float targetPitch = Mathf.Clamp(cyclicPitchCmd, -1f, 1f) * cfg.cyclicTiltMaxPitch * 0.35f;
-            float targetRoll = Mathf.Clamp(cyclicRollCmd, -1f, 1f) * cfg.cyclicTiltMaxRoll * 0.35f;
-
-            // Authority fades with low rotor RPM
-            float auth = Mathf.Clamp01(rotorRPM / cfg.rotorRPMNominal * 1.15f);
-            float step = cfg.cyclicAuthority * dt;
-            diskPitchDeg = Mathf.MoveTowards(diskPitchDeg, targetPitch * auth, cfg.cyclicTiltMaxPitch * step);
-            diskRollDeg = Mathf.MoveTowards(diskRollDeg, targetRoll * auth, cfg.cyclicTiltMaxRoll * step);
-
-            state.bladeBeta = diskPitchDeg;
-            state.bladeGamma = diskRollDeg;
-        }
-
-        /// <summary>Thrust vector in body space from the tilted rotor disk.</summary>
-        private Vector3 ComputeRotorThrust(float rhoRatio, float agl, float sink, out float vrs)
-        {
-            float tMax = cfg.MaxThrustAtDensity(rhoRatio);
-            float thrust = CurrentThrustCoefficient() / FullCollectiveCt * tMax;
-            thrust = Mathf.Clamp(thrust, 0f, tMax * 1.2f);
-
-            // Ground effect: extra lift from reduced induced flow
-            float ge = 1f;
+            // Ground effect, fading with height and with forward speed.
+            float agl = Mathf.Max(0f, pos.y - cfg.gearHeight - GroundHeight(pos.x, pos.z));
             float geRange = cfg.rotorRadius * cfg.groundEffectRange;
-            if (agl >= 0f && agl < geRange)
+            if (agl < geRange)
             {
-                float proximity = 1f - agl / geRange;
-                ge = 1f + cfg.groundEffectBonus * proximity * proximity;
+                float p = 1f - agl / geRange;
+                thrust *= 1f + cfg.groundEffectBonus * p * p * (1f - Mathf.Clamp01(hSpeed / 20f));
             }
 
-            // Vortex ring state: descending into own downwash column
-            float discArea = Mathf.PI * cfg.rotorRadius * cfg.rotorRadius;
-            float inducedVel = Mathf.Sqrt(Mathf.Max(thrust, 0f) / (2f * cfg.airDensitySeaLevel * rhoRatio * discArea));
-            float sinkRatio = sink / Mathf.Max(inducedVel * 1.6f, 3f);
-            float speed = rb.linearVelocity.magnitude;
-            vrs = Mathf.Clamp01((sinkRatio - 0.55f) * 1.6f)
-                * Mathf.Clamp01(1f - speed / 28f)
-                * Mathf.Clamp01(1.05f - collectiveCmd * 0.8f);
+            // Vortex ring state: fast vertical descent at low airspeed into own downwash.
+            float diskArea = Mathf.PI * cfg.rotorRadius * cfg.rotorRadius;
+            float viHover = Mathf.Sqrt(Mathf.Max(tNominal, 1f) / (2f * rho * diskArea)) * Mathf.Max(rpmFrac, 0.05f);
+            float sink = Mathf.Max(0f, -vL.y);
+            float vrs = Mathf.Clamp01((sink / Mathf.Max(viHover * 1.6f, 3f) - 0.55f) * 1.6f)
+                      * Mathf.Clamp01(1f - hSpeed / 12f) * rpm01;
+            state.vrsIntensity = vrs;
+            thrust *= 1f - 0.35f * vrs;
 
-            // Near-Vne soft limit (retreating blade compressibility)
-            float iasFrac = state.ias / cfg.maxIAS;
-            thrust *= 1f - Mathf.Pow(Mathf.Clamp01((iasFrac - 0.85f) / 0.25f), 2f) * 0.25f;
+            // Soft never-exceed limit (retreating-blade stall / compressibility).
+            float ias = airVel.magnitude * Mathf.Sqrt(Mathf.Max(rhoRatio, 0.05f));
+            float over = Mathf.Clamp01((ias / cfg.maxIAS - 0.9f) / 0.25f);
+            thrust *= 1f - 0.25f * over * over;
 
-            Quaternion diskTilt = Quaternion.Euler(diskPitchDeg, 0f, diskRollDeg);
-            return diskTilt * Vector3.up * (thrust * ge * (1f - vrs * 0.35f));
-        }
+            thrust = Mathf.Clamp(thrust, 0f, tMaxRho * 1.3f * rpmFrac * rpmFrac);
 
-        // ============================= AERODYNAMICS =============================
+            Vector3 diskAxis = new Vector3(
+                Mathf.Sin(diskB1),
+                Mathf.Cos(diskA1) * Mathf.Cos(diskB1),
+                Mathf.Sin(diskA1)).normalized;
+            Vector3 rotorForceL = diskAxis * thrust;
+            Vector3 forceL = rotorForceL;
+            Vector3 torqueL = Vector3.Cross(new Vector3(0f, cfg.hubHeight, 0f), rotorForceL);
+            // Hub spring moment and aerodynamic rotor damping.
+            torqueL.x += cfg.hubStiffness * diskA1 * rpmSq01 - cfg.rotorPitchDamping * wL.x * rpm01;
+            torqueL.z += -cfg.hubStiffness * diskB1 * rpmSq01 - cfg.rotorRollDamping * wL.z * rpm01;
 
-        private Vector3 ComputeAeroDrag(float rho)
-        {
-            Vector3 vLocal = transform.InverseTransformDirection(airVel);
+            // ---------------- Rotor power and engine ----------------
+            float viEff = viHover / Mathf.Sqrt(1f + Mathf.Pow(hSpeed / Mathf.Max(viHover, 1f), 2f));
+            float pInduced = cfg.inducedPowerFactor * thrust * viEff;
+            float pClimb = thrust * vL.y;   // negative in descent: the airflow drives the rotor
+            float pProfile = cfg.profilePowerKw * 1000f * rhoRatio * (0.45f + 2.4f * collective) * rpmFrac * rpmFrac * rpmFrac;
+            float pParasite = 0.5f * rho * cfg.dragAreaFwd * Mathf.Abs(vL.z * vL.z * vL.z);
+            float pAero = pInduced + pClimb + pProfile + pParasite;
+            float qAero = pAero / Mathf.Max(rotorOmega, omegaNom * 0.2f);
 
-            // Root drag, quadratic per body axis (fuselage + skids).
-            // Body-local axes here: x = lateral, y = up, z = nose-forward (nose is +Z).
-            // Side-on area (x) covers fuselage + skid rails; frontal area (z) is smaller.
-            Vector3 f = Vector3.zero;
-            f.x = -Mathf.Sign(vLocal.x) * 0.5f * rho * cfg.dragAreaSide * vLocal.x * vLocal.x;
-            f.y = -Mathf.Sign(vLocal.y) * 0.5f * rho * cfg.dragAreaVert * vLocal.y * vLocal.y;
-            f.z = -Mathf.Sign(vLocal.z) * 0.5f * rho * cfg.dragAreaFwd * vLocal.z * vLocal.z * 0.55f;
-
-            // Rotor windmill-brake drag: in descent steeper than inflow the disk acts as a
-            // drag plate, limiting autorotation descent to ~20 m/s instead of free-fall.
-            // Thresholded so it never fights climb or shallow powered descents.
-            float sinkExcess = Mathf.Max(0f, -vLocal.y - 5f) * Mathf.Max(0.2f, 1.4f - collectiveCmd);
-            float discArea = Mathf.PI * cfg.rotorRadius * cfg.rotorRadius;
-            f.y += 0.5f * rho * sinkExcess * sinkExcess * discArea * 0.85f;
-
-            return transform.TransformDirection(f);
-        }
-
-        /// <summary>Tail surfaces give weathervaning; angular damping keeps rates sane.</summary>
-        private Vector3 ComputeStabilityTorques(float rho)
-        {
-            Vector3 vLocal = transform.InverseTransformDirection(airVel);
-            Vector3 torqueLocal = Vector3.zero;
-
-            float tailArm = cfg.tailBoomLength * 0.55f; // m behind CG
-
-            // Vertical fin: resists sideslip (aligns nose with relative wind in yaw).
-            // Body axes: x = lateral, z = nose-forward — a fin feels SIDEWAYS flow.
-            // Sign: slipping right (vLocal.x > 0) gives +Y torque = nose-right yaw,
-            // verified stable in flight (negating it inverts weathervaning and diverges).
-            float finForce = 0.5f * rho * 2.4f * vLocal.x * Mathf.Abs(vLocal.x);
-            torqueLocal.y += finForce * tailArm;
-            if (recordDebugSamples) dbgFinY = finForce * tailArm;
-
-            // Tail boom vertical surface: pitch alignment into climb/descent flow
-            float stabForce = 0.5f * rho * 1.4f * vLocal.y * Mathf.Abs(vLocal.y);
-            torqueLocal.x += -stabForce * tailArm;
-            if (recordDebugSamples) dbgStabX = -stabForce * tailArm;
-
-            // Angular damping (must be evaluated in body frame: torque is local)
-            Vector3 wLocal = transform.InverseTransformDirection(rb.angularVelocity);
-            torqueLocal.y += -wLocal.y * cfg.yawDamping * 6500f;
-            torqueLocal.x += -wLocal.x * 1600f;
-            torqueLocal.z += -wLocal.z * 1600f;
-            if (recordDebugSamples) { dbgDampX = -wLocal.x * 1600f; dbgDampY = -wLocal.y * cfg.yawDamping * 6500f; dbgDampZ = -wLocal.z * 1600f; }
-
-            // Rotor-disk self-leveling: a tilted rotor disk (and the thrust it carries)
-            // gives a pendulum-hang restoring moment toward level, plus gyroscopic rate
-            // damping, so the craft settles into hands-off stability. Scaled by rotor RPM
-            // so it fades on the ground and during engine-out (autorotation keeps flying).
-            // Attenuated on the ground: gear contact there already handles rest stability.
-            float rotorFrac = Mathf.Clamp01(rotorRPM / cfg.rotorRPMNominal);
-            float gearAttenuation = groundedThisStep ? 0.25f : 1f;
-            float pitchRad = WrapAngleRad(transform.localEulerAngles.x);
-            float rollRad = WrapAngleRad(transform.localEulerAngles.z);
-            // levelGain is now a 0..1 envelope (rotor spooled + airborne); stiffness and
-            // rate damping are direct torque coefficients in Hz-style N·m units from config.
-            float levelGain = rotorFrac * gearAttenuation;
-            torqueLocal.x += -pitchRad * cfg.pitchRollStiffness * levelGain - wLocal.x * cfg.attitudeRateDamping * levelGain;
-            torqueLocal.z += -rollRad * cfg.pitchRollStiffness * levelGain - wLocal.z * cfg.attitudeRateDamping * levelGain;
-            if (recordDebugSamples) { dbgLevelX = torqueLocal.x - dbgStabX; dbgLevelZ = torqueLocal.z; }
-
-            return transform.TransformDirection(torqueLocal);
-        }
-
-        /// <summary>localEulerAngles is 0–360°; wrap a tilt angle into −180°…180° and return radians.</summary>
-        private static float WrapAngleRad(float eulerDeg)
-        {
-            float wrapped = Mathf.DeltaAngle(0f, eulerDeg); // (-180, 180]
-            return wrapped * Mathf.Deg2Rad;
-        }
-
-        private Vector3 ComputeTailYawTorque()
-        {
-            Vector3 wLocal = transform.InverseTransformDirection(rb.angularVelocity);
-            float rotorOmega = rotorRPM * 2f * Mathf.PI / 60f;
-
-            // Main rotor reaction torque yaws the nose opposite the rotor (assume nose-left)
-            float reaction = (state.engineOn && engineMaster ? powerKw : 0f) * 1000f * 0.97f / Mathf.Max(rotorOmega, 5f);
-
-            // Tail rotor: pedals command anti-torque thrust at the boom tail (nose-right = +Y).
-            // Sized so full pedal ≈ 1.3x the reaction torque (real tails have a little in reserve).
-            float tailMaxN = reaction * 1.3f / Mathf.Max(cfg.tailBoomLength, 0.5f) + 150f;
-            float rotorFrac = Mathf.Clamp01(rotorRPM / cfg.rotorRPMNominal);
-            float tailN = tailRotorPitch * tailMaxN * rotorFrac;
-
-            // Yaw stability augmentation: trim away most of the main-rotor reaction and
-            // add yaw-rate damping so the craft holds heading hands-off (a raw reaction/
-            // damping balance leaves it spinning ~2 rad/s). Pedals remain additive, so
-            // the pilot keeps full authority on top of the trim.
-            if (state.engineOn && engineMaster && reaction > 0f)
+            float tauMax = cfg.engineMaxPower * 1000f / omegaNom;
+            bool engineRunning = engineRequested && state.fuelKg > 0f;
+            if (state.engineOn && !engineRunning)
             {
-                float sasDemand = cfg.yawSasTrim + Mathf.Clamp(-wLocal.y * cfg.yawSasRateGain, -0.5f, 0.5f);
-                tailN += Mathf.Clamp(sasDemand * reaction / Mathf.Max(cfg.tailBoomLength, 0.5f), -tailMaxN, tailMaxN) * rotorFrac;
+                state.engineOn = false;
+                if (state.fuelKg <= 0f) state.NotifyEngineFailure();
+            }
+            else if (!state.engineOn && engineRunning)
+            {
+                state.engineOn = true;
             }
 
-            // Tail rotor thrust acts at the boom arm → yaw moment (N·m)
-            if (recordDebugSamples) dbgTailY = -reaction + tailN * cfg.tailBoomLength;
-            return transform.up * (-reaction + tailN * cfg.tailBoomLength);
-        }
+            float torqueCmd = 0f;
+            if (engineRunning)
+            {
+                // Governor: ramp the RPM reference up during start, then hold it.
+                rotorTarget = Mathf.Min(omegaNom,
+                    Mathf.Max(rotorTarget, rotorOmega) + omegaNom / Mathf.Max(cfg.rotorStartTime, 1f) * dt);
+                torqueCmd = Mathf.Max(qAero, 0f) / cfg.drivetrainEfficiency
+                          + cfg.rotorInertia * cfg.governorGain * (rotorTarget - rotorOmega);
+                torqueCmd = Mathf.Clamp(torqueCmd, 0f, tauMax);
+            }
+            else
+            {
+                rotorTarget = rotorOmega;
+            }
+            engineTorque = Mathf.MoveTowards(engineTorque, torqueCmd, tauMax * cfg.engineSpoolRate * dt);
+            float shaftTorque = engineTorque * cfg.drivetrainEfficiency;
+            rotorOmega = Mathf.Clamp(rotorOmega + (shaftTorque - qAero) / cfg.rotorInertia * dt, 0f, omegaNom * 1.25f);
 
-        private Vector3 SampleBuffetForce(float vrs)
-        {
-            if (vrs <= 0.01f) return Vector3.zero;
-            float t = Time.time;
-            float h1 = Mathf.PerlinNoise(t * 9.7f, 0.3f) - 0.5f;
-            float h2 = Mathf.PerlinNoise(t * 7.3f, 10.1f) - 0.5f;
-            float h3 = Mathf.PerlinNoise(t * 8.9f, 7.7f) - 0.5f;
-            Vector3 f = new Vector3(h1, 0.35f + h2 * 0.5f, h3);
-            return (transform.rotation * f) * (vrs * 5200f);
-        }
+            float powerKw = engineTorque * rotorOmega / 1000f;
+            state.enginePowerKw = powerKw;
+            state.torqueFraction = Mathf.Clamp01(engineTorque / tauMax);
+            state.fuelKg = Mathf.Max(0f, state.fuelKg - powerKw * cfg.fuelBurnKgPerKwh * dt / 3600f);
 
-        private Vector3 SampleBuffetTorque(float vrs)
-        {
-            if (vrs <= 0.01f) return Vector3.zero;
-            float t = Time.time * 11.1f;
-            float h1 = Mathf.PerlinNoise(t, 20.2f) - 0.5f;
-            float h2 = Mathf.PerlinNoise(t * 0.9f, 30.4f) - 0.5f;
-            return transform.rotation * (new Vector3(h1, 0f, h2)) * (vrs * 5200f);
-        }
+            // ---------------- Tail rotor (anti-torque + yaw SAS) ----------------
+            float tailAvail = cfg.tailRotorMaxThrust * rpmSq01 * rhoRatio;
+            float trim = shaftTorque / cfg.tailArm / Mathf.Max(tailAvail, 1f);
+            float pedal = Mathf.Clamp(pedalCmd, -1f, 1f);
+            float yawRateCmd = (grounded && rpmFrac < 0.5f) ? 0f : pedal * cfg.sasYawRateMax / (1f + hSpeed / 25f);
+            // Turn coordination: in a banked turn at speed the nose must follow the turn.
+            float coordinated = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 18f, hSpeed))
+                              * cfg.gravity * Mathf.Tan(Mathf.Clamp(bankRight, -1f, 1f)) / Mathf.Max(hSpeed, 8f);
+            float yawErr = yawRateCmd + coordinated - wL.y;
+            float headingHold = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 18f, hSpeed));
+            if (grounded) sasIntYaw = 0f;
+            else sasIntYaw = Mathf.Clamp(
+                (sasIntYaw + yawErr * cfg.sasYawIntegralGain * dt) * (1f - (1f - headingHold) * dt * 2f), -0.3f, 0.3f);
+            tailCommand = Mathf.Clamp(trim + cfg.sasYawGain * yawErr + sasIntYaw * headingHold + pedal * 0.15f, -1f, 1f);
+            torqueL.y += -shaftTorque + tailCommand * tailAvail * cfg.tailArm;
 
-        // ============================= LANDING GEAR =============================
+            // ---------------- Fuselage aerodynamics ----------------
+            forceL.x += -0.5f * rho * cfg.dragAreaSide * vL.x * Mathf.Abs(vL.x);
+            forceL.y += -0.5f * rho * cfg.dragAreaVert * vL.y * Mathf.Abs(vL.y);
+            forceL.z += -0.5f * rho * cfg.dragAreaFwd * vL.z * Mathf.Abs(vL.z);
 
-        private Vector3 ComputeGearForces(float dt)
-        {
-            Vector3 forceW = Vector3.zero;
+            // Vertical fin: side force at the tail -> weathervaning and yaw damping.
+            Vector3 rFin = new Vector3(0f, 0.6f, -cfg.tailArm);
+            Vector3 vFin = vL + Vector3.Cross(wL, rFin);
+            float finLimit = 0.5f * rho * cfg.finArea * 1.2f * vFin.sqrMagnitude + 50f;
+            float finForce = Mathf.Clamp(
+                -0.5f * rho * cfg.finArea * vFin.x * (cfg.tailLiftSlope * Mathf.Abs(vFin.z) + Mathf.Abs(vFin.x)),
+                -finLimit, finLimit);
+            Vector3 finF = new Vector3(finForce, 0f, 0f);
+            forceL += finF;
+            torqueL += Vector3.Cross(rFin, finF);
+
+            // Horizontal stabilizer: pitch stability and pitch damping.
+            Vector3 rStab = new Vector3(0f, 0f, -cfg.stabilizerArm);
+            Vector3 vStab = vL + Vector3.Cross(wL, rStab);
+            float stabLimit = 0.5f * rho * cfg.stabilizerArea * 1.2f * vStab.sqrMagnitude + 50f;
+            float stabForce = Mathf.Clamp(
+                -0.5f * rho * cfg.stabilizerArea * vStab.y * (cfg.tailLiftSlope * Mathf.Abs(vStab.z) + Mathf.Abs(vStab.y)),
+                -stabLimit, stabLimit);
+            Vector3 stabF = new Vector3(0f, stabForce, 0f);
+            forceL += stabF;
+            torqueL += Vector3.Cross(rStab, stabF);
+
+            // Vortex ring buffet.
+            if (vrs > 0.01f)
+            {
+                float t = Time.time;
+                forceL += new Vector3(
+                    Mathf.PerlinNoise(t * 9.7f, 0.3f) - 0.5f,
+                    Mathf.PerlinNoise(t * 7.3f, 10.1f) - 0.5f,
+                    Mathf.PerlinNoise(t * 8.9f, 7.7f) - 0.5f) * (vrs * 2500f);
+                torqueL += new Vector3(
+                    Mathf.PerlinNoise(t * 11.1f, 20.2f) - 0.5f,
+                    0f,
+                    Mathf.PerlinNoise(t * 10.0f, 30.4f) - 0.5f) * (vrs * 1800f);
+            }
+
+            Vector3 force = rot * forceL;
+            Vector3 torque = rot * torqueL;
+            force += Vector3.down * (cfg.mass * cfg.gravity);
+
+            // ---------------- Landing gear ----------------
             int contacts = 0;
-
+            float maxClosing = 0f;
             for (int i = 0; i < cfg.gearPoints.Length; i++)
             {
-                Vector3 gp = transform.TransformPoint(cfg.gearPoints[i]);
-                float groundY = TerrainSampler.Instance.SampleHeight(gp.x, gp.z);
-                // See ComputeContactInfo: gear points already include the gear
-                // height offset; don't add cfg.gearHeight a second time.
-                float pen = groundY - gp.y;
-                if (pen <= 0f) continue;
+                Vector3 r = rot * cfg.gearPoints[i];
+                Vector3 p = pos + r;
+                float pen = GroundHeight(p.x, p.z) - p.y;
+                if (pen <= 0f)
+                {
+                    gearGripped[i] = false;
+                    continue;
+                }
 
                 contacts++;
-                Vector3 vAtPoint = rb.linearVelocity + Vector3.Cross(rb.angularVelocity, gp - rb.worldCenterOfMass);
-                float sink = Mathf.Max(0f, -vAtPoint.y);
-
-                float normalLoad = Mathf.Max(0f, pen * cfg.gearStiffness * 0.25f + sink * cfg.gearDamping);
-                Vector3 nForce = Vector3.up * normalLoad;
-
-                // Skid sliding friction (opposes horizontal ground-relative motion)
-                Vector3 fricVel = vAtPoint; fricVel.y = 0f;
-                Vector3 fricDir = Vector3.zero;
-                float fricMag = 0f;
-                if (fricVel.sqrMagnitude > 0.001f)
+                Vector3 n = GroundNormal(p.x, p.z);
+                Vector3 vP = vel + Vector3.Cross(omega, r);
+                float vn = Vector3.Dot(vP, n);
+                if (!gearGripped[i])
                 {
-                    fricDir = -fricVel.normalized;
-                    fricMag = Mathf.Min(fricVel.magnitude * cfg.mass * 3.5f, normalLoad * cfg.skidFrictionMu);
+                    gearGripped[i] = true;
+                    gearAnchors[i] = p;
+                    maxClosing = Mathf.Max(maxClosing, -vn);
                 }
 
-                forceW += nForce + fricDir * fricMag;
+                float normalLoad = Mathf.Max(0f, cfg.gearStiffness * pen * n.y - cfg.gearDamping * vn);
 
-                // Skid yaw friction: the friction above acts along each skid point's own
-                // motion, which is nearly parallel to the skid, so it barely resists
-                // standing on the ground spinning in yaw. Add a direct yaw-rate brake
-                // scaled by this point's normal load (no input; keeps grounded craft still).
-                gearYawBrakeY += -rb.angularVelocity.y * normalLoad * cfg.skidFrictionMu * 0.35f;
-
-                // Hard-landing / crash verdicts while touching down
-                if (Phase != FlightPhase.Crashed && crashCooldown <= 0f && airTime > 0.35f)
+                // Friction: a spring from the grip point holds the skid still (static
+                // friction); past mu*N the grip point is dragged along (sliding).
+                Vector3 stretch = p - gearAnchors[i];
+                stretch -= n * Vector3.Dot(stretch, n);
+                Vector3 vt = vP - n * vn;
+                Vector3 friction = -cfg.gearLateralStiffness * stretch - cfg.gearLateralDamping * vt;
+                float frictionMag = friction.magnitude;
+                float frictionMax = cfg.skidFrictionMu * normalLoad;
+                if (frictionMag > frictionMax)
                 {
-                    float tiltUp = Vector3.Dot(transform.up, Vector3.up);
-                    if (sink > cfg.crashImpactSpeed || (tiltUp < Mathf.Cos(40f * Mathf.Deg2Rad) && rb.linearVelocity.magnitude > 6f))
-                    {
-                        Crash(Mathf.Clamp01(Mathf.Max(sink, rb.linearVelocity.magnitude * 0.5f) / cfg.crashImpactSpeed));
-                        return forceW;
-                    }
-                    else if (sink < cfg.landingMaxSinkSpeed && !landingAnnounced)
-                    {
-                        landingAnnounced = true;
-                        Phase = FlightPhase.Grounded;
-                        state.NotifyLanded(sink);
-                    }
+                    friction *= frictionMax / Mathf.Max(frictionMag, 1e-6f);
+                    gearAnchors[i] = p + friction.normalized * (frictionMax / cfg.gearLateralStiffness);
+                }
+
+                Vector3 f = n * normalLoad + friction;
+                force += f;
+                torque += Vector3.Cross(r, f);
+            }
+
+            // ---------------- Touchdown / crash verdicts ----------------
+            if (contacts > 0 && contactCount == 0 && airTime > 0.5f)
+                touchdownClosing = maxClosing;
+            contactCount = contacts;
+
+            if (maxClosing > cfg.crashImpactSpeed)
+            {
+                Crash("HARD IMPACT", maxClosing / (cfg.crashImpactSpeed * 2f));
+                return;
+            }
+            if (contacts > 0 && up.y < Mathf.Cos(cfg.rolloverAngleDeg * Mathf.Deg2Rad))
+            {
+                Crash("ROLLOVER", 0.6f);
+                return;
+            }
+
+            if (contacts > 0) { airTime = 0f; groundTime += dt; }
+            else { groundTime = 0f; airTime += dt; }
+
+            if (Phase == FlightPhase.Grounded && airTime > 0.5f)
+            {
+                Phase = FlightPhase.Airborne;
+            }
+            else if (Phase == FlightPhase.Airborne && groundTime > 0.25f)
+            {
+                Phase = FlightPhase.Grounded;
+                state.NotifyLanded(touchdownClosing);
+            }
+
+            // ---------------- Integrate (semi-implicit Euler, body-frame inertia) ----------------
+            vel += force / cfg.mass * dt;
+
+            Vector3 tL = inv * torque;
+            float ix = cfg.inertiaPitch, iy = cfg.inertiaYaw, iz = cfg.inertiaRoll;
+            // Euler's rigid-body equations, including gyroscopic coupling.
+            Vector3 wNew = new Vector3(
+                wL.x + (tL.x - (iz - iy) * wL.y * wL.z) / ix * dt,
+                wL.y + (tL.y - (ix - iz) * wL.z * wL.x) / iy * dt,
+                wL.z + (tL.z - (iy - ix) * wL.x * wL.y) / iz * dt);
+            wNew = Vector3.ClampMagnitude(wNew, 8f); // guards the integrator, far above any flyable rate
+            omega = rot * wNew;
+
+            pos += vel * dt;
+            float spin = omega.magnitude;
+            if (spin > 1e-7f)
+                rot = (Quaternion.AngleAxis(spin * dt * Mathf.Rad2Deg, omega / spin) * rot).normalized;
+        }
+
+        /// <summary>Anything other than the skids touching the ground ends the flight.</summary>
+        private void CheckAirframeStrike()
+        {
+            for (int i = 0; i < cfg.strikePoints.Length; i++)
+            {
+                Vector3 p = pos + rot * cfg.strikePoints[i];
+                if (p.y < GroundHeight(p.x, p.z))
+                {
+                    Crash("AIRFRAME STRIKE", Mathf.Clamp01(vel.magnitude / 20f));
+                    return;
                 }
             }
 
-            return forceW;
+            if (rotorOmega < cfg.RotorOmegaNominal * 0.15f) return;
+            float tipRadius = cfg.rotorRadius * 0.95f;
+            for (int k = 0; k < 4; k++)
+            {
+                float ang = k * Mathf.PI * 0.5f;
+                Vector3 local = new Vector3(Mathf.Cos(ang) * tipRadius, cfg.hubHeight, Mathf.Sin(ang) * tipRadius);
+                Vector3 p = pos + rot * local;
+                if (p.y < GroundHeight(p.x, p.z))
+                {
+                    Crash("BLADE STRIKE", 1f);
+                    return;
+                }
+            }
         }
 
-        // ============================= PHASE / EVENTS =============================
-
-        private void OnCollisionEnter(Collision col)
-        {
-            if (Phase == FlightPhase.Crashed || crashCooldown > 0f) return;
-            if (col.gameObject.layer != LayerMask.NameToLayer("Ground")) return;
-
-            float closing = Mathf.Max(0f, -Vector3.Dot(rb.linearVelocity, col.GetContact(0).normal));
-            if (closing > cfg.crashImpactSpeed * 0.5f)
-                Crash(Mathf.Clamp01(closing / cfg.crashImpactSpeed));
-        }
-
-        public void Crash(float severity)
+        public void Crash(string reason, float severity)
         {
             if (Phase == FlightPhase.Crashed) return;
             Phase = FlightPhase.Crashed;
-            crashCooldown = 999f;
 
-            // Terrain has no physics collider (contact is analytic), so once we
-            // stop integrating the rigidbody would drift forever on its leftover
-            // velocity. Anchor the wreck: kill all motion, lay it near-level, and
-            // rest it just above the sampled ground so it stays visible on the hill.
-            rb.linearVelocity = Vector3.zero;
-            rb.angularVelocity = Vector3.zero;
-            var pos = transform.position;
-            if (TerrainSampler.Instance != null)
-            {
-                float groundY = TerrainSampler.Instance.SampleHeight(pos.x, pos.z);
-                pos.y = groundY + cfg.gearHeight * 0.5f;
-            }
-            else
-            {
-                pos.y = Mathf.Max(pos.y, cfg.gearHeight * 0.5f);
-            }
-            var flat = Quaternion.Euler(0f, transform.eulerAngles.y, 0f);
-            // Leave a hint of the crash attitude so wrecks still look crashed.
-            transform.SetPositionAndRotation(
-                pos,
-                Quaternion.Slerp(flat, transform.rotation, 0.25f) * Quaternion.Euler(8f, 0f, 6f));
-            if (recordDebugSamples && DebugLog != null)
-                DebugLog.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                    "t={0:F3} CRASH severity={1:F2} anchored at {2:F1},{3:F1},{4:F1}", Time.time, severity, pos.x, pos.y, pos.z));
+            vel = Vector3.zero;
+            omega = Vector3.zero;
+            engineRequested = false;
+            engineTorque = 0f;
 
-            state.NotifyCrash(severity);
+            // Keep the wreck on the surface rather than buried in the hill.
+            float minY = GroundHeight(pos.x, pos.z) + cfg.gearHeight * 0.5f;
+            if (pos.y < minY) pos.y = minY;
+            prevPos = pos;
+            prevRot = rot;
+
+            state.engineOn = false;
+            state.crashed = true;
+            state.crashReason = reason;
+            state.NotifyCrash(Mathf.Clamp01(severity));
         }
 
-        public void OnRespawnComplete()
+        // ============================= HELPERS =============================
+
+        private static float GroundHeight(float x, float z)
         {
-            crashCooldown = 0f;
-            landingAnnounced = false;
-            Phase = FlightPhase.Grounded;
+            return TerrainSampler.Instance != null ? TerrainSampler.Instance.SampleHeight(x, z) : 0f;
         }
 
-        private void PublishState()
+        private static Vector3 GroundNormal(float x, float z)
         {
-            state.collective = collectiveCmd;
-            state.power = Mathf.Clamp01(powerKw / cfg.engineMaxPower);
-            Vector3 dv = rb.linearVelocity - prevVelocity;
-            float accel = dv.magnitude / Mathf.Max(Time.fixedDeltaTime, 1e-4f);
-            state.gForce = Mathf.Clamp(accel / cfg.gravity + (Phase == FlightPhase.Grounded || Phase == FlightPhase.Crashed ? 1f : 0f) * 0f, 0f, 4f);
+            return TerrainSampler.Instance != null ? TerrainSampler.Instance.SampleNormal(x, z) : Vector3.up;
+        }
+
+        private void PublishState(float tick)
+        {
+            Vector3 fwd = rot * Vector3.forward;
+            Vector3 right = rot * Vector3.right;
+            Vector3 up = rot * Vector3.up;
+            float rhoRatio = cfg.DensityAt(pos.y) / cfg.airDensitySeaLevel;
+            Vector3 airVel = vel - wind;
+
+            state.velocity = vel;
+            state.airspeed = airVel;
+            state.ias = airVel.magnitude * Mathf.Sqrt(Mathf.Max(rhoRatio, 0.05f));
+            state.groundSpeed = new Vector2(vel.x, vel.z).magnitude;
+            state.verticalSpeed = vel.y;
+            state.altitudeMSL = pos.y;
+            state.altitudeAGL = Mathf.Max(0f, pos.y - cfg.gearHeight - GroundHeight(pos.x, pos.z));
+            state.pitchDeg = Mathf.Asin(Mathf.Clamp(fwd.y, -1f, 1f)) * Mathf.Rad2Deg;
+            state.rollDeg = Mathf.Atan2(-right.y, up.y) * Mathf.Rad2Deg;
+            float heading = Mathf.Atan2(fwd.x, fwd.z) * Mathf.Rad2Deg;
+            state.headingDeg = heading < 0f ? heading + 360f : heading;
+
+            // Load factor felt on board: acceleration minus gravity, in g.
+            Vector3 accel = (vel - velAtTickStart) / Mathf.Max(tick, 1e-4f);
+            state.gForce = Phase == FlightPhase.Crashed ? 1f : (accel + Vector3.up * cfg.gravity).magnitude / cfg.gravity;
+
+            float rpmFrac = rotorOmega / cfg.RotorOmegaNominal;
+            state.rotorRPM = rpmFrac * cfg.rotorRPMNominal;
+            state.rotorRPMFraction = rpmFrac;
+            state.collective = Mathf.Clamp01(collectiveCmd);
+            state.diskPitchDeg = diskA1 * Mathf.Rad2Deg;
+            state.diskRollDeg = diskB1 * Mathf.Rad2Deg;
+            state.tailRotorCommand = tailCommand;
+            state.sasModeName = sasMode == SasMode.AttitudeHold ? "ATT" : "RATE";
+
+            state.grounded = Phase == FlightPhase.Grounded;
+            state.inAutorotation = !state.engineOn && Phase == FlightPhase.Airborne;
+            state.lowRotorRpm = Phase == FlightPhase.Airborne && rpmFrac < cfg.lowRpmWarning;
+            if (Phase == FlightPhase.Crashed)
+            {
+                state.enginePowerKw = 0f;
+                state.torqueFraction = 0f;
+                state.vrsIntensity = 0f;
+            }
         }
     }
 }

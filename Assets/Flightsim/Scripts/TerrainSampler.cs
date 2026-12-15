@@ -3,78 +3,62 @@ using UnityEngine;
 namespace LogisticCaptain
 {
     /// <summary>
-    /// Single source of truth for ground height. Wraps the runtime-built heightfield
-    /// made by TerrainGenerator (falls back to a Unity Terrain component if present).
-    ///
-    /// Heights are bilinearly interpolated from TerrainData.GetHeights directly: the
-    /// native Terrain.SampleHeight cache does not reliably refresh when a runtime
-    /// TerrainData is modified (observed in-editor: SampleHeight kept returning stale
-    /// values after SetHeights), while GetHeights always reflects current data.
+    /// Single source of truth for ground height. Holds the metre heightfield that
+    /// TerrainGenerator produced and samples it bilinearly in managed code: no
+    /// native calls and no allocations, so the flight model can query it thousands
+    /// of times per second. The rendered Unity Terrain is built from the same array,
+    /// so what you see is what the skids touch.
     /// </summary>
     public class TerrainSampler : MonoBehaviour
     {
         public static TerrainSampler Instance { get; private set; }
 
-        private Terrain heightfieldTerrain;
+        private float[,] heights;   // metres, indexed [z, x]
+        private int resolution;
+        private float originX, originZ, cellSize, baseY;
+
+        public bool HasHeightfield => heights != null;
 
         private void Awake() => Instance = this;
         private void OnDestroy() { if (Instance == this) Instance = null; }
 
-        /// <summary>World-space ground height under a world (x, y=z) position.</summary>
-        public float SampleHeight(Vector2 xz) => SampleHeight(xz.x, xz.y);
-
-        /// <summary>World-space ground height under (x, z).</summary>
-        public float SampleHeight(float x, float z)
+        /// <summary>
+        /// Binds a square heightfield. <paramref name="metreHeights"/> is indexed [z, x];
+        /// <paramref name="origin"/> is the world position of sample [0, 0].
+        /// </summary>
+        public void BindHeightfield(float[,] metreHeights, Vector3 origin, float worldSize)
         {
-            if (heightfieldTerrain != null)
-                return SampleFromTerrain(heightfieldTerrain, x, z);
-            if (Terrain.activeTerrain != null)
-                return SampleFromTerrain(Terrain.activeTerrain, x, z);
-            return 0f;
+            Instance = this; // BindHeightfield can run in the same frame the component was added
+            heights = metreHeights;
+            resolution = metreHeights.GetLength(0);
+            originX = origin.x;
+            originZ = origin.z;
+            baseY = origin.y;
+            cellSize = worldSize / (resolution - 1);
         }
 
-        public void BindHeightfield(Terrain t) => heightfieldTerrain = t;
+        /// <summary>World-space ground height under a world (x, z) position.</summary>
+        public float SampleHeight(Vector2 xz) => SampleHeight(xz.x, xz.y);
 
-        /// <summary>Bilinear height sample straight from the terrain's heightmap data.</summary>
-        private static float SampleFromTerrain(Terrain t, float x, float z)
+        /// <summary>World-space ground height under (x, z). Clamps outside the map.</summary>
+        public float SampleHeight(float x, float z)
         {
-            TerrainData d = t.terrainData;
-            if (d == null) return 0f;
+            if (heights == null) return 0f;
 
-            Transform tr = t.transform;
-            Vector3 pos = tr.position;
-            Vector3 scale = tr.lossyScale;
-            Vector3 size = d.size;
-
-            // World -> terrain-local (assumes axis-aligned terrain; rotate by inverse for safety).
-            Vector3 local = tr.rotation == Quaternion.identity
-                ? new Vector3(x - pos.x, 0f, z - pos.z)
-                : tr.InverseTransformPoint(new Vector3(x, pos.y, z));
-
-            float u = (local.x / scale.x + size.x * 0.5f) / size.x;
-            float v = (local.z / scale.z + size.z * 0.5f) / size.z;
-            u = Mathf.Clamp01(u);
-            v = Mathf.Clamp01(v);
-
-            int res = d.heightmapResolution;
-            float fx = u * (res - 1f);
-            float fz = v * (res - 1f);
-            int x0 = Mathf.Clamp(Mathf.FloorToInt(fx), 0, res - 2);
-            int z0 = Mathf.Clamp(Mathf.FloorToInt(fz), 0, res - 2);
+            float fx = Mathf.Clamp((x - originX) / cellSize, 0f, resolution - 1f);
+            float fz = Mathf.Clamp((z - originZ) / cellSize, 0f, resolution - 1f);
+            int x0 = Mathf.Min((int)fx, resolution - 2);
+            int z0 = Mathf.Min((int)fz, resolution - 2);
             float tx = fx - x0;
             float tz = fz - z0;
 
-            float[,] h = d.GetHeights(x0, z0, 2, 2);
-            float h00 = h[0, 0], h10 = h[1, 0], h01 = h[0, 1], h11 = h[1, 1];
-            float nx0 = Mathf.Lerp(h00, h10, tx);
-            float nx1 = Mathf.Lerp(h01, h11, tx);
-            float norm = Mathf.Lerp(nx0, nx1, tz);
-
-            return pos.y + norm * size.y * scale.y;
+            float h0 = Mathf.Lerp(heights[z0, x0], heights[z0, x0 + 1], tx);
+            float h1 = Mathf.Lerp(heights[z0 + 1, x0], heights[z0 + 1, x0 + 1], tx);
+            return baseY + Mathf.Lerp(h0, h1, tz);
         }
 
-        /// <summary>Approximate surface normal from finite differences.</summary>
-        public Vector3 SampleNormal(float x, float z, float eps = 1.5f)
+        /// <summary>Surface normal from central differences.</summary>
+        public Vector3 SampleNormal(float x, float z, float eps = 0.75f)
         {
             float hL = SampleHeight(x - eps, z);
             float hR = SampleHeight(x + eps, z);

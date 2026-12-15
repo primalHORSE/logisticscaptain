@@ -29,7 +29,8 @@ namespace LogisticCaptain
             float t = Time.time;
 
             // Altitude shear (power-law profile, capped for sanity)
-            float shear = Mathf.Pow(Mathf.Max(pos.y - TerrainGnd(pos), 1f) / 10f, shearExp);
+            float groundH = TerrainGnd(pos);
+            float shear = Mathf.Pow(Mathf.Max(pos.y - groundH, 1f) / 10f, shearExp);
             shear = Mathf.Clamp(shear, 0.05f, 1.6f);
 
             Vector3 wind = baseWind * shear;
@@ -38,7 +39,8 @@ namespace LogisticCaptain
             float gx = Mathf.PerlinNoise(t * gustFrequency, 11.1f) - 0.5f;
             float gz = Mathf.PerlinNoise(t * gustFrequency * 1.13f, 47.3f) - 0.5f;
             float gy = (Mathf.PerlinNoise(t * gustFrequency * 0.7f, 83.9f) - 0.5f) * 0.5f;
-            wind += new Vector3(gx, gy, gz).normalized * (gustAmount * turbulence) * shear;
+            // Scaled so each channel swings roughly +/- gustAmount * turbulence.
+            wind += new Vector3(gx, gy, gz) * (2f * gustAmount * turbulence * shear);
 
             // Local turbulence patchiness tied to horizontal position and altitude
             float localTurb = turbulence * (0.6f + 0.8f * (Mathf.PerlinNoise(pos.x * 0.002f, pos.z * 0.002f + t * 0.05f)));
@@ -50,7 +52,6 @@ namespace LogisticCaptain
             if (thermalStrength > 0f)
             {
                 float cell = Mathf.PerlinNoise(pos.x / thermalScale, pos.z / thermalScale);
-                float groundH = TerrainGnd(pos);
                 float warmth = cell + groundH * 0.0009f;
                 wind.y += (warmth - 0.4f) * thermalStrength * (2f - shear);
             }

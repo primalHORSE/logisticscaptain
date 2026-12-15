@@ -3,94 +3,137 @@ using UnityEngine;
 namespace LogisticCaptain
 {
     /// <summary>
-    /// Physical parameters for the helicopter. Defaults are tuned to a light
-    /// utility helicopter (AS350-ish): ~1250 kg MTOW, 10.3 m main rotor,
-    /// ~390 RPM rotor speed. All SI units.
+    /// Physical parameters for the helicopter. Defaults describe a light utility
+    /// helicopter (AS350-class): 1250 kg, 10.3 m main rotor, 390 RPM. All SI units.
+    ///
+    /// Body axes follow Unity: +X right, +Y up, +Z nose. The transform origin is the
+    /// centre of gravity; every offset below is measured from it.
+    ///
+    /// There is exactly one live instance, owned by <see cref="FlightState.config"/>.
+    /// NOTE: values saved in the scene override the defaults written here, so after
+    /// retuning in code use the "Reset Config To Code Defaults" context menu on
+    /// FlightState (or edit the values in the inspector).
     /// </summary>
     [System.Serializable]
     public class HelicopterConfig
     {
         [Header("Mass properties")]
-        public float mass = 1250f;                 // kg (MTOW, incl. fuel)
-        public float inertiaYaw = 2200f;           // kg*m^2 about yaw axis
-        public float inertiaPitch = 3200f;
-        public float inertiaRoll = 3000f;
-        public Vector3 cgOffset = new Vector3(0f, 0.35f, 0.15f);
+        public float mass = 1250f;                 // kg
+        public float inertiaPitch = 3200f;         // kg*m^2 about body X
+        public float inertiaYaw = 2600f;           // kg*m^2 about body Y
+        public float inertiaRoll = 1100f;          // kg*m^2 about body Z
 
         [Header("Main rotor")]
-        public float rotorRadius = 5.15f;          // m (full radius)
-        public float rotorRPMNominal = 390f;       // flight RPM
-        public float maxThrust = 19500f;           // N at 100% collective, nominal RPM, SL density
-        public float rotorInertia = 1600f;         // kg*m^2 (scaled rotor polar inertia)
-        public float cyclicTiltMaxPitch = 24f;     // deg, disk tilt limits
-        public float cyclicTiltMaxRoll = 22f;
-        public float cyclicAuthority = 2.6f;       // 1/s approach rate of disk tilt
+        public float rotorRadius = 5.15f;          // m
+        public float rotorRPMNominal = 390f;       // governed flight RPM
+        public float maxThrust = 19500f;           // N at full collective, nominal RPM, sea level
+        [Range(0f, 0.5f)] public float flatPitchThrustFraction = 0.10f; // thrust left at zero collective
+        public float rotorInertia = 1800f;         // kg*m^2, rotor + drivetrain (autorotation energy store)
+        public float hubHeight = 1.3f;             // m, rotor hub above the CG
+        public float diskTiltMaxDeg = 9f;          // disk tilt at full cyclic
+        public float diskResponseTime = 0.12f;     // s, flapping lag
+        public float hubStiffness = 14000f;        // N*m/rad of disk tilt (hub spring moment)
+        public float rotorPitchDamping = 7000f;    // N*m per rad/s
+        public float rotorRollDamping = 3200f;     // N*m per rad/s
+        public float flapbackDegPerMs = 0.06f;     // disk blow-back per m/s of airspeed (speed stability)
+        public float heaveDamping = 0.7f;          // 1/s, thrust change with flow through the disk
+        public float translationalLiftBonus = 0.12f; // extra thrust once in clean air (above ~20 m/s)
 
         [Header("Engine / drivetrain")]
-        public float engineMaxPower = 900f;        // kW shaft power available
-        public float idlePowerFraction = 0.10f;
-        public float engineSpoolRate = 0.5f;       // 1/s power approach
-        public float governorResponse = 4.0f;      // RPM hold strength
+        public float engineMaxPower = 640f;        // kW shaft power
+        public float engineSpoolRate = 1.5f;       // 1/s, torque slew as a fraction of max torque
+        public float rotorStartTime = 12f;         // s from stopped rotor to flight RPM
+        public float governorGain = 3f;            // 1/s RPM-hold stiffness
+        public float drivetrainEfficiency = 0.97f;
+        public float inducedPowerFactor = 1.15f;
+        public float profilePowerKw = 140f;        // blade profile power coefficient at nominal RPM
+        public float fuelCapacityKg = 260f;
+        public float fuelBurnKgPerKwh = 0.32f;
 
-        [Header("Drag areas (Cd*A, m^2)")]
-        public float dragAreaFwd = 1.9f;      // frontal: along nose axis (body +Z)
-        public float dragAreaSide = 5.0f;     // side-on: along body X (fuselage + skids)
-        public float dragAreaVert = 8.0f;     // along local up
-        public float rotorProfileDragCoef = 0.011f;
-        public float bladeFlappingDragGain = 0.0038f; // profile drag rise with blade pitch
-        public float rotorBladeDragCoef = 0.00015f;   // blade airfoil drag → profile shaft power
+        [Header("Fuselage drag (Cd*A, m^2)")]
+        public float dragAreaFwd = 1.05f;          // along the nose axis
+        public float dragAreaSide = 5.0f;          // side-on
+        public float dragAreaVert = 8.0f;          // vertical
 
         [Header("Tail")]
-        public float tailBoomLength = 3.6f;       // m, tail rotor arm
-        public float tailRotorEfficiency = 0.6f;  // authority fraction over reaction torque
-        public float yawDamping = 0.85f;          // vertical fin weathervaning strength
-        public float pitchRollStiffness = 1080f;  // N·m/rad: rotor-disk self-leveling (targets ~0.6 rad/s natural freq)
-        public float attitudeRateDamping = 3300f; // N·m/(rad/s): pitch/roll rate damping (near-critical for the stiffness above)
-        public float yawSasTrim = 1.0f;           // fraction of reaction torque auto-trimmed hands-off
-        public float yawSasRateGain = 0.6f;       // tail force per rad/s of yaw-rate error (SAS damping)
+        public float tailArm = 6.3f;               // m, tail rotor / fin behind the CG
+        public float tailRotorMaxThrust = 5200f;   // N at nominal RPM, sea level
+        public float finArea = 1.2f;               // m^2 vertical fin
+        public float stabilizerArea = 1.0f;        // m^2 horizontal stabilizer
+        public float stabilizerArm = 5.0f;         // m behind the CG
+        public float tailLiftSlope = 3.0f;         // per rad
+
+        [Header("Stability augmentation (SAS)")]
+        public float sasMaxPitchDeg = 15f;         // attitude commanded at full stick (attitude-hold mode)
+        public float sasMaxBankDeg = 30f;
+        public float sasAttitudeGain = 4f;         // stick units per rad of attitude error
+        public float sasRateGain = 1.2f;           // stick units per rad/s
+        public float sasIntegralGain = 1.5f;       // trims out flapback and CG offsets
+        public float rateCommandMax = 0.9f;        // rad/s at full stick (rate-command mode)
+        public float sasYawRateMax = 1.0f;         // rad/s at full pedal in the hover
+        public float sasYawGain = 1.6f;
+        public float sasYawIntegralGain = 2.0f;    // heading hold in the hover
+        public bool hoverAssist = true;            // stick centred and slow: lean against drift
+        public float hoverAssistDegPerMs = 2f;
+        public float hoverAssistMaxDeg = 10f;
 
         [Header("Environment")]
         public float airDensitySeaLevel = 1.225f;  // kg/m^3
         public float atmosphereScaleHeight = 8500f; // m
-        public float groundEffectRange = 2.0f;      // x rotorRadius
-        public float groundEffectBonus = 0.2f;      // +20% lift at zero AGL, fading out
+        public float groundEffectRange = 2.0f;     // x rotor radius
+        public float groundEffectBonus = 0.2f;     // +20% thrust with the skids on the ground
         public float gravity = 9.81f;
 
         [Header("Landing gear")]
-        public float gearHeight = 0.95f;           // m, rb origin to ground on skids
-        public float gearStiffness = 90000f;       // N/m per skid
-        public float gearDamping = 9000f;          // N*s/m per skid
-        public float skidFrictionMu = 0.55f;       // skid vs ground
-        public Vector3[] gearPoints =              // local-space contact points
+        public float gearHeight = 1.2f;            // m, CG above ground when parked
+        public float gearStiffness = 30000f;       // N/m per contact point
+        public float gearDamping = 6000f;          // N*s/m per contact point
+        public float gearLateralStiffness = 80000f; // N/m per point, static-friction grip
+        public float gearLateralDamping = 6000f;   // N*s/m per point
+        public float skidFrictionMu = 0.6f;
+        // Unloaded skid contact points. They sit 0.1 m below the drawn skids so the
+        // spring compresses to the drawn height under the parked weight.
+        public Vector3[] gearPoints =
         {
-            new Vector3( 1.35f, -0.95f, -1.15f),
-            new Vector3(-1.35f, -0.95f, -1.15f),
-            new Vector3( 1.35f, -0.95f,  1.35f),
-            new Vector3(-1.35f, -0.95f,  1.35f),
+            new Vector3( 1.05f, -1.3f, -1.1f),
+            new Vector3(-1.05f, -1.3f, -1.1f),
+            new Vector3( 1.05f, -1.3f,  1.5f),
+            new Vector3(-1.05f, -1.3f,  1.5f),
+        };
+        // Airframe points that must never touch the ground (nose, tail boom, fin, mast).
+        public Vector3[] strikePoints =
+        {
+            new Vector3(0f, -0.3f,  2.3f),
+            new Vector3(0f,  0.3f, -6.4f),
+            new Vector3(0f,  1.0f, -6.4f),
+            new Vector3(0f,  1.5f,  0f),
         };
 
         [Header("Limits")]
-        public float stallWarningRPM = 0.90f;   // rotor low RPM warning fraction
-        public float maxIAS = 75f;              // m/s, never-exceed (soft)
-        public float crashImpactSpeed = 8.0f;   // m/s into terrain = wreck
-        public float landingMaxSinkSpeed = 2.4f; // m/s for a "safe landing" verdict
-        public float autorotationRPMMin = 0.55f; // rotor fraction below which R/W is deadly
+        public float maxIAS = 75f;                 // m/s, never-exceed (soft)
+        public float crashImpactSpeed = 6f;        // m/s closing speed on the skids that wrecks the craft
+        public float landingMaxSinkSpeed = 2.4f;   // m/s, above this a touchdown counts as hard
+        public float rolloverAngleDeg = 55f;       // tilt on the ground beyond which it rolls over
+        public float lowRpmWarning = 0.90f;        // rotor RPM fraction for the warning
+
+        public float RotorOmegaNominal => rotorRPMNominal * 2f * Mathf.PI / 60f;
 
         public float DensityAt(float altitudeM)
         {
             return airDensitySeaLevel * Mathf.Exp(-altitudeM / atmosphereScaleHeight);
         }
 
-        public float DensityRatioAt(float altitudeM)
-        {
-            return DensityAt(altitudeM) / airDensitySeaLevel;
-        }
-
+        /// <summary>Thrust falls off slightly slower than density.</summary>
         public float MaxThrustAtDensity(float rhoRatio)
         {
-            // Thrust scales sub-linearly with density (tip speeds, Reynolds effects)
             return maxThrust * Mathf.Pow(Mathf.Max(rhoRatio, 0.05f), 0.92f);
         }
-    }
 
+        /// <summary>Collective (0..1) that holds a hover out of ground effect at the given density ratio.</summary>
+        public float HoverCollective(float rhoRatio)
+        {
+            float frac = mass * gravity / Mathf.Max(MaxThrustAtDensity(rhoRatio), 1f);
+            return Mathf.Clamp01((frac - flatPitchThrustFraction) / Mathf.Max(1f - flatPitchThrustFraction, 0.01f));
+        }
+    }
 }

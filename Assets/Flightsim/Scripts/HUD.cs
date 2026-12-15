@@ -1,232 +1,318 @@
+using System.Text;
 using UnityEngine;
+using UnityEngine.InputSystem;
 using UnityEngine.UI;
 
 namespace LogisticCaptain
 {
     /// <summary>
-    /// Programmatic uGUI instrument panel. Builds its own Canvas (Screen Space
-    /// Overlay) and populates text gauges: airspeed, altitude (AGL + MSL bar),
-    /// rotor RPM, torque/power, vertical speed, heading, wind, distance to
-    /// objective, plus warning banners for VRS / low RPM / engine / crash.
-    /// All drawn in code so no prefab or font asset wiring is required
-    /// (uses the built-in legacy font "LegacyRuntime.ttf" via Resources fallback).
+    /// Instrument overlay, built entirely in code (no prefabs or sprites needed):
+    ///  - flight data panel (top-left) with collective and torque bars
+    ///  - destination bearing and distance (top-centre)
+    ///  - attitude indicator (bottom-centre)
+    ///  - mission status and timer (top-right)
+    ///  - warning / result banner (centre) and a contextual hint line
+    ///  - controls reference (bottom-left, toggle with H)
+    /// Every element is positioned with explicit anchors, so the layout is the same
+    /// at any resolution (scaled from a 1280x720 reference).
     /// </summary>
     public class HUD : MonoBehaviour
     {
         public static HUD Instance { get; private set; }
 
+        public bool showHelp = true;
+
         private FlightState state;
         private MissionManager mission;
 
-        private Text vSpeedText;      // ground speed / airspeed
-        private Text altText;
-        private Text rpmText;
-        private Text powerText;
-        private Text vsiText;
-        private Text headingText;
-        private Text windText;
+        private Text dataText;
         private Text navText;
-        private Text objectiveText;
-        private Text statusBanner;
-        private Image rpmBar;
-        private Image powerBar;
+        private Text missionText;
+        private Text bannerText;
+        private Text hintText;
+        private Text helpText;
+        private GameObject helpPanel;
+        private RectTransform collectiveFill;
+        private RectTransform hoverMark;
+        private RectTransform torqueFill;
+        private Image torqueFillImage;
+        private RectTransform horizonPivot;
+        private RectTransform horizonGround;
+        private Font font;
+
+        private readonly StringBuilder sb = new StringBuilder(256);
+
+        private const float BarWidth = 150f;
+        private const float HorizonPixelsPerDegree = 2.5f;
+
+        private static readonly Color PanelColor = new Color(0f, 0f, 0f, 0.45f);
+        private static readonly Color Amber = new Color(1f, 0.7f, 0.1f);
+        private static readonly Color Good = new Color(0.35f, 0.9f, 0.4f);
 
         private void Awake()
         {
             Instance = this;
-            state = FindFirstObjectByType<FlightState>();
-            mission = FindFirstObjectByType<MissionManager>();
             BuildUI();
+        }
+
+        private void Start()
+        {
+            state = FlightState.Instance != null ? FlightState.Instance : FindFirstObjectByType<FlightState>();
+            mission = MissionManager.Instance != null ? MissionManager.Instance : FindFirstObjectByType<MissionManager>();
+        }
+
+        private void OnDestroy()
+        {
+            if (Instance == this) Instance = null;
         }
 
         private void Update()
         {
-            KickWatch.Probe("HUD.Update");
-            if (state == null) state = FindFirstObjectByType<FlightState>();
+            Keyboard kb = Keyboard.current;
+            if (kb != null && kb.hKey.wasPressedThisFrame) showHelp = !showHelp;
+            if (helpPanel.activeSelf != showHelp) helpPanel.SetActive(showHelp);
 
-            float ias = state != null ? state.ias : 0f;
-            vSpeedText.text = $"IAS {ias * 1.944f:0} kt";
+            if (state == null) return;
+            HelicopterConfig cfg = state.config;
 
-            float agl = state != null ? state.altitudeAGL : -1f;
-            float msl = state != null && state.craftRoot != null ? state.craftRoot.position.y : 0f;
-            altText.text = agl >= 0f ? $"ALT {agl:0} m AGL\nMSL {msl:0} m" : $"MSL {msl:0} m";
+            // ---- Flight data ----
+            Vector3 wind = state.windAtCraft;
+            float windFrom = Mathf.Repeat(Mathf.Atan2(-wind.x, -wind.z) * Mathf.Rad2Deg, 360f);
 
-            float rpm = state != null ? state.rotorRPM : 0f;
-            float nom = state != null && state.config != null ? state.config.rotorRPMNominal : 390f;
-            float rpmFrac = nom > 0f ? rpm / nom : 0f;
-            rpmText.text = $"ROTOR {rpm:0} RPM ({rpmFrac * 100f:0}%)";
-            if (rpmBar != null) rpmBar.fillAmount = Mathf.Clamp01(rpmFrac);
+            sb.Length = 0;
+            sb.Append("IAS   ").Append((state.ias * 1.944f).ToString("0")).Append(" kt\n");
+            sb.Append("GS    ").Append((state.groundSpeed * 1.944f).ToString("0")).Append(" kt\n");
+            sb.Append("ALT   ").Append(state.altitudeAGL.ToString("0")).Append(" m AGL  (")
+              .Append(state.altitudeMSL.ToString("0")).Append(" MSL)\n");
+            sb.Append("V/S   ").Append(state.verticalSpeed.ToString("+0.0;-0.0;0.0")).Append(" m/s\n");
+            sb.Append("HDG   ").Append(state.headingDeg.ToString("000")).Append("\n");
+            sb.Append("ROTOR ").Append((state.rotorRPMFraction * 100f).ToString("0")).Append(" %\n");
+            sb.Append("FUEL  ").Append(state.fuelKg.ToString("0")).Append(" kg\n");
+            sb.Append("WIND  ").Append(windFrom.ToString("000")).Append(" / ")
+              .Append((wind.magnitude * 1.944f).ToString("0")).Append(" kt\n");
+            sb.Append("SAS   ").Append(state.sasModeName).Append("     G ").Append(state.gForce.ToString("0.0"));
+            dataText.text = sb.ToString();
 
-            float power = state != null ? state.power : 0f;
-            float tq = state != null ? state.torqueNm : 0f;
-            powerText.text = $"PWR {power * 100f:0}%  TRQ {tq:0} Nm";
-            if (powerBar != null) powerBar.fillAmount = Mathf.Clamp01(power);
+            // ---- Bars ----
+            SetBar(collectiveFill, state.collective);
+            float rhoRatio = cfg.DensityAt(state.altitudeMSL) / cfg.airDensitySeaLevel;
+            hoverMark.anchoredPosition = new Vector2(BarWidth * cfg.HoverCollective(rhoRatio), 0f);
+            SetBar(torqueFill, state.torqueFraction);
+            torqueFillImage.color = state.torqueFraction > 0.95f ? Color.red : (state.torqueFraction > 0.85f ? Amber : Good);
 
-            float vs = 0f;
-            if (state != null && state.body != null) vs = state.body.linearVelocity.y;
-            vsiText.text = $"VSI {vs:+0.0;-0.0} m/s";
+            // ---- Attitude indicator ----
+            horizonPivot.localRotation = Quaternion.Euler(0f, 0f, state.rollDeg);
+            horizonGround.anchoredPosition = new Vector2(0f, -Mathf.Clamp(state.pitchDeg, -60f, 60f) * HorizonPixelsPerDegree);
 
-            if (state != null && state.craftRoot != null)
+            // ---- Navigation ----
+            if (mission != null && mission.destPad != null && state.craftRoot != null)
             {
-                float hdg = state.craftRoot.eulerAngles.y;
-                headingText.text = $"HDG {hdg:000}°";
+                Vector3 toDest = mission.currentObjective - state.craftRoot.position;
+                float bearing = Mathf.Repeat(Mathf.Atan2(toDest.x, toDest.z) * Mathf.Rad2Deg, 360f);
+                float rel = Mathf.DeltaAngle(state.headingDeg, bearing);
+                string arrow = Mathf.Abs(rel) <= 5f ? "^"
+                             : rel < -90f ? "<<" : rel < 0f ? "<"
+                             : rel > 90f ? ">>" : ">";
+                float km = mission.distanceToObjective / 1000f;
+                navText.text = $"DEST  {bearing:000}   {km:0.00} km   {arrow}";
+
+                sb.Length = 0;
+                sb.Append(FormatTime(mission.elapsed));
+                if (mission.bestTimeSec < float.MaxValue) sb.Append("\nBEST ").Append(FormatTime(mission.bestTimeSec));
+                missionText.text = sb.ToString();
             }
 
-            if (state != null)
-                windText.text = $"WIND {state.windAtCraft.magnitude:0.0} m/s";
-
-            if (mission != null && mission.destPad != null && state != null && state.craftRoot != null)
-            {
-                float d = Vector3.Distance(state.craftRoot.position, mission.currentObjective);
-                navText.text = $"DEST {d / 1000f:0.00} km";
-
-                if (objectiveText != null)
-                {
-                    // Bearing arrow toward destination (0° = north, 90° = east).
-                    Vector3 toDest = mission.currentObjective - state.craftRoot.position;
-                    float bearing = Mathf.Atan2(toDest.x, toDest.z) * Mathf.Rad2Deg;
-                    if (bearing < 0f) bearing += 360f;
-                    float rel = Mathf.DeltaAngle(state.craftRoot.eulerAngles.y, bearing);
-                    string arrow = rel < -112f ? "<<  " : rel < -22f ? " \\  " : rel <= 22f ? " ^  " : rel < 112f ? "  / " : "  >>";
-                    objectiveText.text = $"DEST {bearing:000}° {arrow}";
-                }
-            }
-
-            UpdateBanner();
+            UpdateBanner(cfg);
         }
 
-        private void UpdateBanner()
+        private void UpdateBanner(HelicopterConfig cfg)
         {
-            string msg = null; Color col = Color.white;
-            if (mission != null)
+            string banner = "";
+            Color bannerColor = Color.white;
+            string hint = "";
+
+            MissionManager.MissionStatus status = mission != null ? mission.status : MissionManager.MissionStatus.InFlight;
+
+            if (state.crashed || status == MissionManager.MissionStatus.Crashed)
             {
-                switch (mission.status)
-                {
-                    case MissionManager.MissionStatus.Crashed: msg = "CRASHED — press R to restart"; col = Color.red; break;
-                    case MissionManager.MissionStatus.Complete: msg = "MISSION COMPLETE — press R to fly again"; col = Color.green; break;
-                }
+                banner = string.IsNullOrEmpty(state.crashReason) ? "CRASHED" : "CRASHED: " + state.crashReason;
+                bannerColor = Color.red;
+                hint = "Press R to restart";
             }
-            if (msg == null && state != null)
+            else if (status == MissionManager.MissionStatus.Complete)
             {
-                if (state.vrsIntensity > 0.4f) { msg = "VORTEX RING STATE — lower collective / forward"; col = new Color(1f, 0.6f, 0f); }
-                else if (state.stallWarning > 0.4f) { msg = "LOW ROTOR RPM"; col = Color.red; }
-                else if (!state.engineOn) { msg = "ENGINE OFFLINE"; col = Color.red; }
+                banner = "MISSION COMPLETE  " + FormatTime(mission.elapsed);
+                bannerColor = Good;
+                hint = (mission.lastLandingHard ? "Hard landing, " : "Touchdown ")
+                     + mission.lastTouchdownSpeed.ToString("0.0") + " m/s.  Press R to fly again";
+            }
+            else if (state.inAutorotation)
+            {
+                banner = "ENGINE OUT: AUTOROTATE";
+                bannerColor = Color.red;
+                hint = "Lower collective, hold 60 kt, flare near the ground, then cushion with collective";
+            }
+            else if (state.lowRotorRpm)
+            {
+                banner = "LOW ROTOR RPM";
+                bannerColor = Color.red;
+                hint = "Lower collective";
+            }
+            else if (state.vrsIntensity > 0.4f)
+            {
+                banner = "VORTEX RING: FLY FORWARD";
+                bannerColor = Amber;
+                hint = "Descending too fast with no airspeed";
+            }
+            else if (state.fuelKg < cfg.fuelCapacityKg * 0.1f && state.engineOn)
+            {
+                banner = "LOW FUEL";
+                bannerColor = Amber;
+            }
+            else if (status == MissionManager.MissionStatus.Preparing)
+            {
+                if (!state.engineOn) hint = "Engine off. Press K to start";
+                else if (state.rotorRPMFraction < 0.97f) hint = "Rotor spooling up...";
+                else hint = "Ready. Hold Left Shift to raise collective and lift off";
+            }
+            else if (state.grounded && mission != null && mission.distanceToObjective > mission.arrivalRadius)
+            {
+                hint = "Landed away from the destination pad";
             }
 
-            statusBanner.text = msg ?? "";
-            statusBanner.color = msg != null ? col : new Color(1f, 1f, 1f, 0f);
+            bannerText.text = banner;
+            bannerText.color = bannerColor;
+            hintText.text = hint;
         }
 
-        // ---------- UI construction ----------
-        private Font font;
+        private static string FormatTime(float seconds)
+        {
+            int total = Mathf.Max(0, Mathf.FloorToInt(seconds));
+            return (total / 60).ToString("00") + ":" + (total % 60).ToString("00");
+        }
+
+        private static void SetBar(RectTransform fill, float fraction)
+        {
+            fill.sizeDelta = new Vector2(BarWidth * Mathf.Clamp01(fraction), fill.sizeDelta.y);
+        }
+
+        // ============================= UI CONSTRUCTION =============================
+
         private void BuildUI()
         {
-            font = GetFont();
+            font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
 
-            GameObject canvasGo = new GameObject("HUD");
+            GameObject canvasGo = new GameObject("HUD Canvas");
             canvasGo.transform.SetParent(transform, false);
             Canvas canvas = canvasGo.AddComponent<Canvas>();
             canvas.renderMode = RenderMode.ScreenSpaceOverlay;
             canvas.sortingOrder = 100;
-            canvasGo.AddComponent<GraphicRaycaster>();
-
-            // Scale helper
-            var scaler = canvasGo.AddComponent<CanvasScaler>();
+            CanvasScaler scaler = canvasGo.AddComponent<CanvasScaler>();
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-            scaler.referenceResolution = new Vector2(1280, 720);
+            scaler.referenceResolution = new Vector2(1280f, 720f);
             scaler.matchWidthOrHeight = 0.5f;
+            Transform root = canvasGo.transform;
 
-            // Root panel container (top-left vertical stack)
-            RectTransform root = MakeRect(canvasGo.transform, "Gauges", Vector2.zero, new Vector2(300, 400), new Vector2(12, 12), new Vector2(0, 1), Vector2.up, Vector2.up);
-            var vle = root.gameObject.AddComponent<VerticalLayoutGroup>();
-            vle.childControlWidth = true; vle.childControlHeight = false; vle.spacing = 4f; vle.padding.left = 0;
+            Vector2 topLeft = new Vector2(0f, 1f);
+            Vector2 topCentre = new Vector2(0.5f, 1f);
+            Vector2 topRight = new Vector2(1f, 1f);
+            Vector2 bottomLeft = new Vector2(0f, 0f);
+            Vector2 bottomCentre = new Vector2(0.5f, 0f);
+            Vector2 centre = new Vector2(0.5f, 0.5f);
 
-            vSpeedText = MakeLabel(root, "IAS", 26);
-            altText = MakeLabel(root, "ALT", 18);
-            rpmText = MakeLabel(root, "RPM", 18);
-            rpmBar = MakeBar(root, "rpmBar", Color.Lerp(Color.red, Color.green, 0.5f));
-            powerText = MakeLabel(root, "PWR", 18);
-            powerBar = MakeBar(root, "powerBar", new Color(0.9f, 0.7f, 0.2f));
-            vsiText = MakeLabel(root, "VSI", 18);
-            headingText = MakeLabel(root, "HDG", 18);
-            windText = MakeLabel(root, "WIND", 18);
-            navText = MakeLabel(root, "NAV", 20);
+            // ---- Flight data panel (top-left) ----
+            RectTransform panel = MakeImage("DataPanel", root, topLeft, topLeft, new Vector2(12f, -12f), new Vector2(250f, 262f), PanelColor).rectTransform;
+            dataText = MakeText("Data", panel, topLeft, topLeft, new Vector2(10f, -8f), new Vector2(236f, 190f), 17, TextAnchor.UpperLeft);
+            dataText.lineSpacing = 1.05f;
 
-            // Objective marker (top-center)
-            var obj = MakeAnchorRect(canvasGo.transform, "Objective", new Vector2(0.5f, 1f), new Vector2(0f, -16f), new Vector2(0.5f, 1f));
-            objectiveText = MakeLabel(obj, "DEST", 22, TextAnchor.UpperCenter);
+            MakeText("CollLabel", panel, topLeft, topLeft, new Vector2(10f, -204f), new Vector2(60f, 20f), 15, TextAnchor.MiddleLeft).text = "COLL";
+            RectTransform collBack = MakeImage("CollBack", panel, topLeft, topLeft, new Vector2(70f, -207f), new Vector2(BarWidth, 14f), new Color(1f, 1f, 1f, 0.15f)).rectTransform;
+            collectiveFill = MakeImage("CollFill", collBack, bottomLeft, bottomLeft, Vector2.zero, new Vector2(0f, 14f), new Color(0.4f, 0.75f, 1f)).rectTransform;
+            // Tick showing the collective that holds a hover at the current altitude.
+            hoverMark = MakeImage("HoverMark", collBack, bottomLeft, new Vector2(0.5f, 0f), Vector2.zero, new Vector2(2f, 20f), Color.white).rectTransform;
 
-            // Status banner (large, centered upper third)
-            var bannerGo = MakeAnchorRect(canvasGo.transform, "Banner", new Vector2(0.5f, 0.62f), new Vector2(0f, 0f), new Vector2(0.5f, 0.62f));
-            statusBanner = MakeLabel(bannerGo, "", 34, TextAnchor.MiddleCenter);
-            statusBanner.rectTransform.anchoredPosition = Vector2.zero;
-            statusBanner.resizeTextForBestFit = false;
-            var rb = statusBanner.rectTransform; rb.sizeDelta = new Vector2(900, 60); rb.anchoredPosition = Vector2.zero;
+            MakeText("TrqLabel", panel, topLeft, topLeft, new Vector2(10f, -230f), new Vector2(60f, 20f), 15, TextAnchor.MiddleLeft).text = "TRQ";
+            RectTransform trqBack = MakeImage("TrqBack", panel, topLeft, topLeft, new Vector2(70f, -233f), new Vector2(BarWidth, 14f), new Color(1f, 1f, 1f, 0.15f)).rectTransform;
+            torqueFillImage = MakeImage("TrqFill", trqBack, bottomLeft, bottomLeft, Vector2.zero, new Vector2(0f, 14f), Good);
+            torqueFill = torqueFillImage.rectTransform;
+
+            // ---- Destination (top-centre) ----
+            navText = MakeText("Nav", root, topCentre, topCentre, new Vector2(0f, -12f), new Vector2(520f, 30f), 22, TextAnchor.UpperCenter);
+
+            // ---- Mission clock (top-right) ----
+            missionText = MakeText("Mission", root, topRight, topRight, new Vector2(-16f, -12f), new Vector2(220f, 60f), 22, TextAnchor.UpperRight);
+
+            // ---- Banner and hint (centre) ----
+            bannerText = MakeText("Banner", root, centre, centre, new Vector2(0f, 150f), new Vector2(1000f, 50f), 34, TextAnchor.MiddleCenter);
+            bannerText.fontStyle = FontStyle.Bold;
+            hintText = MakeText("Hint", root, centre, centre, new Vector2(0f, 110f), new Vector2(1000f, 30f), 19, TextAnchor.MiddleCenter);
+
+            // ---- Attitude indicator (bottom-centre) ----
+            Image sky = MakeImage("Attitude", root, bottomCentre, bottomCentre, new Vector2(0f, 16f), new Vector2(150f, 150f), new Color(0.25f, 0.5f, 0.85f, 0.85f));
+            sky.gameObject.AddComponent<RectMask2D>();
+            horizonPivot = MakeRect("HorizonPivot", sky.rectTransform, centre, centre, Vector2.zero, Vector2.zero);
+            // Brown half below the horizon line; its top edge is the horizon.
+            horizonGround = MakeImage("Ground", horizonPivot, centre, new Vector2(0.5f, 1f), Vector2.zero, new Vector2(700f, 400f), new Color(0.45f, 0.3f, 0.15f, 0.9f)).rectTransform;
+            MakeImage("HorizonLine", horizonGround, new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), Vector2.zero, new Vector2(700f, 2f), Color.white);
+            // Fixed aircraft symbol
+            MakeImage("WingL", sky.rectTransform, centre, centre, new Vector2(-32f, 0f), new Vector2(34f, 3f), Amber);
+            MakeImage("WingR", sky.rectTransform, centre, centre, new Vector2(32f, 0f), new Vector2(34f, 3f), Amber);
+            MakeImage("Dot", sky.rectTransform, centre, centre, Vector2.zero, new Vector2(5f, 5f), Amber);
+
+            // ---- Controls reference (bottom-left) ----
+            Image help = MakeImage("HelpPanel", root, bottomLeft, bottomLeft, new Vector2(12f, 12f), new Vector2(330f, 196f), PanelColor);
+            helpPanel = help.gameObject;
+            helpText = MakeText("Help", help.rectTransform, topLeft, topLeft, new Vector2(10f, -8f), new Vector2(314f, 184f), 14, TextAnchor.UpperLeft);
+            helpText.text =
+                "W / S        cyclic forward / back\n" +
+                "A / D        cyclic left / right\n" +
+                "Q / E        pedals (yaw)\n" +
+                "Shift / Ctrl collective up / down\n" +
+                "Mouse wheel  fine collective\n" +
+                "T            SAS mode (ATT / RATE)\n" +
+                "K            engine on / off\n" +
+                "R            restart\n" +
+                "H            hide this help";
         }
 
-        private Font GetFont()
+        private RectTransform MakeRect(string objectName, Transform parent, Vector2 anchor, Vector2 pivot, Vector2 anchoredPos, Vector2 size)
         {
-            // Built-in legacy font resource (present in Unity's UI package resources).
-            var f = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-            if (f == null) f = Resources.GetBuiltinResource<Font>("Arial.ttf");
-            return f;
-        }
-
-        private RectTransform MakeRect(Transform parent, string name, Vector2 anchoredPos, Vector2 size, Vector2 pivotOffset, Vector2 anchor, Vector2 hAlign, Vector2 vAlign)
-        {
-            var go = new GameObject(name);
-            go.transform.SetParent(parent, false);
-            var rt = go.AddComponent<RectTransform>();
-            rt.anchorMin = anchor; rt.anchorMax = anchor;
-            rt.pivot = new Vector2(0.5f, 0.5f);
+            GameObject go = new GameObject(objectName, typeof(RectTransform));
+            RectTransform rt = go.GetComponent<RectTransform>();
+            rt.SetParent(parent, false);
+            rt.anchorMin = anchor;
+            rt.anchorMax = anchor;
+            rt.pivot = pivot;
             rt.anchoredPosition = anchoredPos;
             rt.sizeDelta = size;
             return rt;
         }
 
-        private RectTransform MakeAnchorRect(Transform parent, string name, Vector2 anchor, Vector2 anchoredPos, Vector2 pivot)
+        private Text MakeText(string objectName, Transform parent, Vector2 anchor, Vector2 pivot, Vector2 anchoredPos, Vector2 size, int fontSize, TextAnchor alignment)
         {
-            var go = new GameObject(name);
-            go.transform.SetParent(parent, false);
-            var rt = go.AddComponent<RectTransform>();
-            rt.anchorMin = anchor; rt.anchorMax = anchor; rt.pivot = pivot;
-            rt.anchoredPosition = anchoredPos;
-            rt.sizeDelta = Vector2.zero;
-            return rt;
+            RectTransform rt = MakeRect(objectName, parent, anchor, pivot, anchoredPos, size);
+            Text text = rt.gameObject.AddComponent<Text>();
+            text.font = font;
+            text.fontSize = fontSize;
+            text.alignment = alignment;
+            text.color = Color.white;
+            text.horizontalOverflow = HorizontalWrapMode.Overflow;
+            text.verticalOverflow = VerticalWrapMode.Overflow;
+            text.raycastTarget = false;
+            text.text = "";
+            Shadow shadow = rt.gameObject.AddComponent<Shadow>();
+            shadow.effectColor = new Color(0f, 0f, 0f, 0.8f);
+            shadow.effectDistance = new Vector2(1.5f, -1.5f);
+            return text;
         }
 
-        private Text MakeLabel(Transform parent, string text, int size, TextAnchor anchor = TextAnchor.UpperLeft)
+        private Image MakeImage(string objectName, Transform parent, Vector2 anchor, Vector2 pivot, Vector2 anchoredPos, Vector2 size, Color color)
         {
-            var go = new GameObject(text.Length > 0 ? "Label_" + text.Substring(0, Mathf.Min(4, text.Length)) : "Label");
-            go.transform.SetParent(parent, false);
-            var t = go.AddComponent<Text>();
-            t.font = font; t.fontSize = size; t.text = text;
-            t.alignment = anchor;
-            t.color = Color.white;
-            t.horizontalOverflow = HorizontalWrapMode.Overflow;
-            t.verticalOverflow = VerticalWrapMode.Overflow;
-            t.raycastTarget = false;
-            var sh = go.AddComponent<Shadow>(); sh.effectColor = new Color(0, 0, 0, 0.8f); sh.effectDistance = new Vector2(1.5f, -1.5f);
-            // For vertical layout sizing
-            var le = go.AddComponent<LayoutElement>(); le.preferredHeight = size + 8f;
-            return t;
-        }
-
-        private Image MakeBar(Transform parent, string name, Color fill)
-        {
-            var bg = new GameObject(name + "_bg");
-            bg.transform.SetParent(parent, false);
-            var bgi = bg.AddComponent<Image>(); bgi.color = new Color(0, 0, 0, 0.5f); bgi.raycastTarget = false;
-            var le = bg.AddComponent<LayoutElement>(); le.preferredHeight = 14f;
-
-            var fillGo = new GameObject(name + "_fill");
-            fillGo.transform.SetParent(bg.transform, false);
-            var rt = fillGo.AddComponent<RectTransform>();
-            rt.anchorMin = Vector2.zero; rt.anchorMax = Vector2.one; rt.offsetMin = Vector2.zero; rt.offsetMax = Vector2.zero;
-            var img = fillGo.AddComponent<Image>();
-            img.color = fill; img.type = Image.Type.Filled; img.fillMethod = Image.FillMethod.Horizontal; img.fillAmount = 0f;
-            img.raycastTarget = false;
-            return img;
+            RectTransform rt = MakeRect(objectName, parent, anchor, pivot, anchoredPos, size);
+            Image image = rt.gameObject.AddComponent<Image>();
+            image.color = color;
+            image.raycastTarget = false;
+            return image;
         }
     }
 }

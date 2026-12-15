@@ -3,24 +3,29 @@ using UnityEngine;
 namespace LogisticCaptain
 {
     /// <summary>
-    /// A-to-B mission controller. Spawns a start pad and a destination pad,
-    /// tracks the active leg, detects arrival (win), reads crash/engine events
-    /// (fail), and offers a respawn. Emits a simple static status the HUD reads.
+    /// A-to-B mission controller. Places the start and destination pads on the
+    /// terrain, times the flight from lift-off, and decides the outcome:
+    /// complete when the craft is settled on its skids inside the destination pad,
+    /// failed on a crash. Restart() puts everything back on the origin pad.
     /// </summary>
     public class MissionManager : MonoBehaviour
     {
-        public enum MissionStatus { Preparing, InFlight, Landed, Crashed, Complete }
+        public enum MissionStatus { Preparing, InFlight, Crashed, Complete }
 
         public static MissionManager Instance { get; private set; }
 
         [Header("Pads")]
-        public float startPadY = 0.5f;
+        public float padRadius = 14f;
         public Color padColorStart = new Color(0.1f, 0.8f, 0.2f, 1f);
         public Color padColorDest = new Color(1f, 0.85f, 0.1f, 1f);
-        [Tooltip("Radius (m) the craft must be within, close to the ground, to complete the mission.")]
-        public float arrivalRadius = 45f;
-        [Tooltip("Max sink rate acceptable for a successful landing.")]
-        public float maxLandingSink = 3.5f;
+        [Tooltip("Height of the beacon column that marks the destination from a distance.")]
+        public float beaconHeight = 250f;
+
+        [Header("Arrival")]
+        [Tooltip("The craft must come to rest within this distance of the destination pad centre.")]
+        public float arrivalRadius = 30f;
+        [Tooltip("Seconds the craft must sit still on the pad before the mission completes.")]
+        public float settleTime = 1.5f;
 
         public MissionStatus status { get; private set; } = MissionStatus.Preparing;
         public Transform startPad { get; private set; }
@@ -28,10 +33,13 @@ namespace LogisticCaptain
         public Vector3 currentObjective => destPad != null ? destPad.position : Vector3.zero;
         public float distanceToObjective { get; private set; }
         public float elapsed { get; private set; }
-        public float bestTimeSec = float.MaxValue;
+        public float bestTimeSec { get; private set; } = float.MaxValue;
+        public float lastTouchdownSpeed { get; private set; }
+        public bool lastLandingHard { get; private set; }
 
         private FlightState state;
-        private Transform craftRoot;
+        private HelicopterFlightModel flightModel;
+        private float settledFor;
 
         private void Awake()
         {
@@ -41,8 +49,7 @@ namespace LogisticCaptain
         private void Start()
         {
             state = FlightState.Instance;
-            craftRoot = state != null ? state.craftRoot : null;
-
+            flightModel = FindFirstObjectByType<HelicopterFlightModel>();
             BuildPads();
 
             if (state != null)
@@ -50,12 +57,6 @@ namespace LogisticCaptain
                 state.OnCrash += HandleCrash;
                 state.OnLanded += HandleLanded;
             }
-
-            if (craftRoot != null && startPad != null)
-                craftRoot.position = startPad.position + Vector3.up * 1.4f;
-
-            KickWatch.Probe("MM.Start");
-            status = MissionStatus.InFlight;
         }
 
         private void OnDestroy()
@@ -70,107 +71,111 @@ namespace LogisticCaptain
 
         private void BuildPads()
         {
-            Vector2 a = TerrainGenerator.OriginPad;
-            Vector2 b = TerrainGenerator.DestPad;
-            float agl = state != null ? 0f : 0f;
-            Vector3 aPos = new Vector3(a.x, 0f, a.y);
-            Vector3 bPos = new Vector3(b.x, 0f, b.y);
-
-            if (TerrainSampler.Instance != null)
-            {
-                aPos.y = TerrainSampler.Instance.SampleHeight(a) + startPadY;
-                bPos.y = TerrainSampler.Instance.SampleHeight(b) + startPadY;
-            }
-
-            // Snap both pads to a shared, near-level height so takeoff/landing works.
-            float padY = Mathf.Max(aPos.y, bPos.y);
-            aPos.y = padY; bPos.y = padY;
-
-            startPad = CreatePad("StartPad", aPos, padColorStart);
-            destPad = CreatePad("DestPad", bPos, padColorDest);
+            startPad = CreatePad("StartPad", TerrainGenerator.OriginPad, padColorStart, false);
+            destPad = CreatePad("DestPad", TerrainGenerator.DestPad, padColorDest, true);
         }
 
-        private Transform CreatePad(string name, Vector3 pos, Color color)
+        private Transform CreatePad(string padName, Vector2 xz, Color color, bool withBeacon)
         {
-            GameObject go = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-            go.name = name;
-            go.transform.position = pos;
-            go.transform.localScale = new Vector3(28f, 0.25f, 28f);
-            Object.Destroy(go.GetComponent<Collider>()); // pads are visual guides, not physics
+            float groundY = TerrainSampler.Instance != null ? TerrainSampler.Instance.SampleHeight(xz) : 0f;
 
-            var mf = go.GetComponent<MeshRenderer>();
-            var shader = Shader.Find("HDRP/Lit") ?? Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
-            Material mat = shader != null ? new Material(shader) : null;
-            if (mat != null)
+            // A thin disc lying just above the ground. Purely visual: the skids rest
+            // on the terrain underneath.
+            GameObject go = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            go.name = padName;
+            go.transform.SetParent(transform, false);
+            go.transform.position = new Vector3(xz.x, groundY + 0.02f, xz.y);
+            go.transform.localScale = new Vector3(padRadius * 2f, 0.01f, padRadius * 2f);
+            RemoveCollider(go);
+            ApplyColor(go, color, false);
+
+            if (withBeacon && beaconHeight > 0f)
             {
-                mat.color = color;
-                mat.EnableKeyword("_EMISSION");
-                mat.SetColor("_EmissionColor", color * 0.35f);
-                mf.sharedMaterial = mat;
+                GameObject beacon = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+                beacon.name = padName + "_Beacon";
+                beacon.transform.SetParent(transform, false);
+                // Starts above rotor height so it cannot be mistaken for an obstacle on the pad.
+                beacon.transform.position = new Vector3(xz.x, groundY + 30f + beaconHeight * 0.5f, xz.y);
+                beacon.transform.localScale = new Vector3(8f, beaconHeight * 0.5f, 8f);
+                RemoveCollider(beacon);
+                ApplyColor(beacon, color, true);
             }
             return go.transform;
         }
 
-        private void Update()
+        private static void RemoveCollider(GameObject go)
         {
-            KickWatch.Probe("MM.Update");
-            if (craftRoot == null)
-            {
-                if (state != null) craftRoot = state.craftRoot;
-                else return;
-            }
-            if (destPad == null) return;
+            Collider c = go.GetComponent<Collider>();
+            if (c != null) Destroy(c);
+        }
 
-            elapsed += Time.unscaledDeltaTime;
-            distanceToObjective = Vector3.Distance(craftRoot.position, destPad.position);
-
-            if (status == MissionStatus.InFlight && state != null)
+        private static void ApplyColor(GameObject go, Color color, bool unlit)
+        {
+            Material mat = MaterialUtil.Create(unlit);
+            if (mat == null) return;
+            MaterialUtil.SetColor(mat, color);
+            var renderer = go.GetComponent<MeshRenderer>();
+            if (renderer != null)
             {
-                // Arrival: within radius AND close to the ground with low sink.
-                bool near = distanceToObjective <= arrivalRadius;
-                bool grounded = state.altitudeAGL >= 0f; /* physics sets AGL when near ground */
-                if (near && grounded && state.altitudeAGL < 6f && Mathf.Abs(state.body ? state.body.linearVelocity.y : 0f) < maxLandingSink)
-                {
-                    CompleteMission();
-                }
+                renderer.sharedMaterial = mat;
+                renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             }
         }
 
-        private void HandleLanded(float sinkSpeed)
+        private void Update()
         {
-            // A "landing" event only completes the mission if we are on the destination pad.
-            if (status == MissionStatus.InFlight && distanceToObjective <= arrivalRadius)
-                CompleteMission();
+            if (state == null || state.craftRoot == null || destPad == null) return;
+
+            Vector3 craft = state.craftRoot.position;
+            Vector3 dest = destPad.position;
+            distanceToObjective = new Vector2(craft.x - dest.x, craft.z - dest.z).magnitude;
+
+            switch (status)
+            {
+                case MissionStatus.Preparing:
+                    // The clock starts at lift-off.
+                    if (!state.grounded && !state.crashed) status = MissionStatus.InFlight;
+                    break;
+
+                case MissionStatus.InFlight:
+                    elapsed += Time.deltaTime;
+                    bool settled = state.grounded && !state.crashed
+                                && distanceToObjective <= arrivalRadius
+                                && state.groundSpeed < 0.5f;
+                    settledFor = settled ? settledFor + Time.deltaTime : 0f;
+                    if (settledFor >= settleTime) CompleteMission();
+                    break;
+            }
+        }
+
+        private void HandleLanded(float closingSpeed)
+        {
+            lastTouchdownSpeed = closingSpeed;
+            lastLandingHard = state != null && closingSpeed > state.config.landingMaxSinkSpeed;
         }
 
         private void HandleCrash(float severity)
         {
-            if (status == MissionStatus.InFlight)
-                status = MissionStatus.Crashed;
+            if (status != MissionStatus.Complete) status = MissionStatus.Crashed;
         }
 
         private void CompleteMission()
         {
             status = MissionStatus.Complete;
             bestTimeSec = Mathf.Min(bestTimeSec, elapsed);
-            Debug.Log($"[Mission] COMPLETE in {elapsed:F1}s (best {bestTimeSec:F1}s).");
+            Debug.Log($"[Mission] Complete in {elapsed:F1} s (best {bestTimeSec:F1} s), touchdown {lastTouchdownSpeed:F1} m/s.");
         }
 
-        [ContextMenu("Respawn / Restart Mission")]
+        [ContextMenu("Restart Mission")]
         public void Restart()
         {
             elapsed = 0f;
-            status = MissionStatus.InFlight;
-            if (state != null)
-            {
-                if (state.craftRoot != null && startPad != null)
-                    state.craftRoot.position = startPad.position + Vector3.up * 1.4f;
-                if (state.body != null)
-                {
-                    state.body.linearVelocity = Vector3.zero;
-                    state.body.angularVelocity = Vector3.zero;
-                }
-            }
+            settledFor = 0f;
+            lastTouchdownSpeed = 0f;
+            lastLandingHard = false;
+            status = MissionStatus.Preparing;
+            if (flightModel == null) flightModel = FindFirstObjectByType<HelicopterFlightModel>();
+            if (flightModel != null) flightModel.Restart();
         }
     }
 }

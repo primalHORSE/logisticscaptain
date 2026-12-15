@@ -3,34 +3,34 @@ using UnityEngine;
 namespace LogisticCaptain
 {
     /// <summary>
-    /// Builds a procedural heightfield terrain at runtime: rolling hills carved by
-    /// layered value-noise, with two flat landing plates flattened in for the
-    /// origin (A) and destination (B) helipads. Also stamps a matching Tree Layer
-    /// and assigns the terrain GameObject to the "Ground" layer so the physics
-    /// craft's ground rays and collision checks resolve against it.
+    /// Builds the world at runtime: a procedural heightfield (layered value noise
+    /// with a ridge component) with two flattened landing areas for the origin (A)
+    /// and destination (B) pads.
     ///
-    /// The terrain is purely analytic + a Unity Terrain used only for height
-    /// sampling and ground collision; there is no tree/mesh scattering to keep
-    /// the scene light and the crash-detection deterministic.
+    /// One metre-height array, indexed [z, x], feeds both consumers:
+    ///  - the rendered Unity Terrain (normalised and passed to SetHeights), and
+    ///  - <see cref="TerrainSampler"/>, which the flight model uses for all ground
+    ///    contact. No physics collider is created; ground contact is analytic.
+    ///
+    /// The map is centred on the world origin, so world (0, 0) is the map centre.
     /// </summary>
-    [DefaultExecutionOrder(-100)] // run before FlightState/physics subsystems
+    [DefaultExecutionOrder(-100)] // before the flight model and mission spawn on the terrain
     public class TerrainGenerator : MonoBehaviour
     {
         [Header("Terrain size / resolution")]
         [Tooltip("Terrain size in metres (square).")]
         public float terrainSize = 8000f;
-        [Range(64, 2048)] public int heightResolution = 1025;
-        [Tooltip("Grid resolution of the physics MeshCollider baked for collisions.")]
-        [Range(65, 2048)] public int physicsMeshResolution = 513;
+        [Tooltip("Heightmap resolution. Unity snaps it to 2^n + 1.")]
+        [Range(65, 2049)] public int heightResolution = 1025;
         [Tooltip("Peak terrain relief in metres before flattening.")]
         public float maxHillHeight = 240f;
 
         [Header("Landing plates")]
-        public Vector2 originPlate = new Vector2(0f, 0f);      // A
-        public Vector2 destPlate = new Vector2(3500f, -3200f); // B
+        public Vector2 originPlate = new Vector2(0f, 0f);      // A (world x, z)
+        public Vector2 destPlate = new Vector2(3500f, -3200f); // B (world x, z)
         public float plateRadius = 60f;
         public float plateBlendRadius = 130f;
-        public float plateHeight = 40f; // absolute elevation the pads sit near
+        public float plateHeight = 40f; // elevation of both pads
 
         [Header("Noise")]
         public int noiseSeed = 20260615;
@@ -41,336 +41,270 @@ namespace LogisticCaptain
         public float ridgeBias = 0.15f;
 
         private Terrain terrain;
-        private float[,] rawMetreHeights;
 
+        public static TerrainGenerator Instance { get; private set; }
         public static Vector2 OriginPad => Instance != null ? Instance.originPlate : Vector2.zero;
         public static Vector2 DestPad => Instance != null ? Instance.destPlate : Vector2.zero;
-        public static TerrainGenerator Instance { get; private set; }
 
-        public void Awake()
+        private void Awake()
         {
             Instance = this;
             BuildTerrain();
         }
 
+        private void OnDestroy()
+        {
+            if (Instance == this) Instance = null;
+        }
+
         [ContextMenu("Rebuild Terrain")]
         public void BuildTerrain()
         {
-            // Wipe any previous generated terrain under this root.
+            Instance = this;
+
+            // Remove the previously generated terrain, if any.
             if (terrain != null)
             {
                 TerrainData oldData = terrain.terrainData;
-                Destroy(terrain.gameObject);
-                if (oldData != null) Destroy(oldData);
+                SafeDestroy(terrain.gameObject);
+                if (oldData != null) SafeDestroy(oldData);
+                terrain = null;
             }
 
-            TerrainData data = new TerrainData
-            {
-                heightmapResolution = heightResolution,
-                size = new Vector3(terrainSize, maxHillHeight + 20f, terrainSize)
-            };
+            float relief = maxHillHeight + 20f;
+            TerrainData data = new TerrainData();
+            data.heightmapResolution = heightResolution;   // must be set before size
+            int res = data.heightmapResolution;            // Unity may have snapped it
+            data.size = new Vector3(terrainSize, relief, terrainSize);
 
-            int res = heightResolution;
-            float[,] heights = new float[res, res];
-            Random.InitState(noiseSeed);
+            float half = terrainSize * 0.5f;
+            float cell = terrainSize / (res - 1);
 
-            // Precompute octave frequencies/amplitudes.
+            // ---- Heights in metres, indexed [z, x] (the layout SetHeights expects) ----
             float[] freq = new float[octaves];
             float[] amp = new float[octaves];
-            float f = baseFrequency, a = 1f, aSum = 0f;
+            Vector2[] offsets = new Vector2[octaves];
+            var rng = new System.Random(noiseSeed);
+            float f = baseFrequency, a = 1f;
             for (int o = 0; o < octaves; o++)
             {
-                freq[o] = f; amp[o] = a; aSum += a;
-                f *= 2.03f; a *= persistence;
+                freq[o] = f;
+                amp[o] = a;
+                offsets[o] = new Vector2(rng.Next(-4096, 4096), rng.Next(-4096, 4096));
+                f *= 2.03f;
+                a *= persistence;
             }
 
-            Vector2Int[] offsets = new Vector2Int[octaves];
-            for (int o = 0; o < octaves; o++)
-                offsets[o] = new Vector2Int(Random.Range(-4096, 4096), Random.Range(-4096, 4096));
-
-            float cell = terrainSize / (res - 1);
-            float halfSize = terrainSize * 0.5f;
-
-            for (int y = 0; y < res; y++)
+            float[,] metres = new float[res, res];
+            for (int zi = 0; zi < res; zi++)
             {
-                float wz = -halfSize + y * cell;
-                for (int x = 0; x < res; x++)
+                float wz = -half + zi * cell;
+                for (int xi = 0; xi < res; xi++)
                 {
-                    float wx = -halfSize + x * cell;
+                    float wx = -half + xi * cell;
                     float n = FractalNoise(wx, wz, freq, amp, offsets);
-                    // Ridge component for mountain silhouettes.
                     float ridge = 1f - Mathf.Abs(FractalNoise(wx + 913f, wz - 517f, freq, amp, offsets));
-                    float h = (n * (1f - ridgeBias) + ridge * ridgeBias);
-                    h = Mathf.InverseLerp(-0.6f, 0.9f, h); // normalize to 0..1-ish
-                    heights[x, y] = h * maxHillHeight;
+                    float h = n * (1f - ridgeBias) + ridge * ridgeBias;
+                    h = Mathf.InverseLerp(-0.6f, 0.9f, h);
+                    metres[zi, xi] = h * maxHillHeight;
                 }
             }
 
-            FlattenPlates(heights, cell, halfSize);
+            FlattenDisc(metres, cell, half, originPlate, plateHeight);
+            FlattenDisc(metres, cell, half, destPlate, plateHeight);
 
-            // Snapshot in metres for the physics collider (SetHeights normalizes in place).
-            rawMetreHeights = (float[,])heights.Clone();
+            float[,] normalized = new float[res, res];
+            for (int zi = 0; zi < res; zi++)
+            {
+                for (int xi = 0; xi < res; xi++)
+                {
+                    float clamped = Mathf.Clamp(metres[zi, xi], 0f, relief);
+                    metres[zi, xi] = clamped;               // keep physics identical to what is drawn
+                    normalized[zi, xi] = clamped / relief;
+                }
+            }
+            data.SetHeights(0, 0, normalized);
 
-            // SetHeights expects normalized 0..1 values; ours are in metres.
-            float sizeY = data.size.y;
-            for (int y = 0; y < res; y++)
-                for (int x = 0; x < res; x++)
-                    heights[x, y] = Mathf.Clamp01(heights[x, y] / sizeY);
+            ApplySurfaceAppearance(data, metres, cell, relief);
 
-            data.SetHeights(0, 0, heights);
-
+            // ---- Rendered terrain, centred on the world origin ----
             GameObject go = new GameObject("GeneratedTerrain");
-            terrain = go.AddComponent<Terrain>();
-            terrain.terrainData = data;
-            go.transform.position = Vector3.zero;
-
-            // Physics: a runtime TerrainCollider is unreliable — Unity bakes its
-            // own internal physics heightmap that stays stale across rebuilds
-            // (ray at map centre kept hitting 113.32 m instead of the 40 m pad).
-            // Bake an explicit physics MeshCollider from the metre heights instead;
-            // it is generated fresh on every BuildTerrain, so geometry always matches.
-            var meshFilter = go.GetComponent<MeshFilter>();
-            if (meshFilter == null) meshFilter = go.AddComponent<MeshFilter>();
-            var phys = BuildPhysicsMesh();
-            meshFilter.sharedMesh = phys;
-            var tc = go.GetComponent<MeshCollider>();
-            if (tc == null) tc = go.AddComponent<MeshCollider>();
-            tc.sharedMesh = phys;
-            tc.convex = false;
-
-            // Visuals: give the heightfield a grass/rock/snow splat so it
-            // doesn't render as a featureless grey sheet.
-            ApplySurfaceAppearance(data);
-
-            // Assign Ground layer so flight-model raycasts hit it.
+            go.transform.SetParent(transform, false);
+            Vector3 origin = new Vector3(-half, 0f, -half);
+            go.transform.SetPositionAndRotation(origin, Quaternion.identity);
             int groundLayer = LayerMask.NameToLayer("Ground");
             if (groundLayer >= 0) go.layer = groundLayer;
 
-            // Bind to the sampler so physics/hud read from this exact heightfield.
-            var sampler = TerrainSampler.Instance != null ? TerrainSampler.Instance : go.AddComponent<TerrainSampler>();
-            if (sampler != null) sampler.BindHeightfield(terrain);
+            terrain = go.AddComponent<Terrain>();
+            terrain.terrainData = data;
+            // The built-in terrain material renders magenta under HDRP.
+            Shader terrainShader = Shader.Find("HDRP/TerrainLit");
+            if (terrainShader != null) terrain.materialTemplate = new Material(terrainShader);
+            terrain.heightmapPixelError = 4f;
+            terrain.basemapDistance = 2000f;
+            terrain.drawInstanced = true;
+            terrain.Flush();
 
-            Debug.Log($"[TerrainGenerator] Built {terrainSize}m terrain at {heightResolution}x{heightResolution}, pads A={originPlate} B={destPlate}.");
+            // ---- Analytic ground for the flight model ----
+            TerrainSampler sampler = GetComponent<TerrainSampler>();
+            if (sampler == null) sampler = TerrainSampler.Instance;
+            if (sampler == null) sampler = gameObject.AddComponent<TerrainSampler>();
+            sampler.BindHeightfield(metres, origin, terrainSize);
+
+            Debug.Log($"[TerrainGenerator] Built {terrainSize} m terrain at {res}x{res}; pads A={originPlate} B={destPlate} at {plateHeight} m.");
         }
 
-        /// <summary>
-        /// Builds a procedural splat map and terrain layers (grass / rock / snow)
-        /// with simple detail noise, so the terrain reads as ground instead of
-        /// flat grey. Runs at terrain-build time only.
-        /// </summary>
-        /// <summary>
-        /// Triangulated ground-height mesh (physicsMeshResolution grid) used as the
-        /// collision geometry. Built from the freshly computed metre heights, so it
-        /// never goes stale the way a runtime TerrainCollider's baked heightmap does.
-        /// </summary>
-        private Mesh BuildPhysicsMesh()
+        private static void SafeDestroy(Object obj)
         {
-            var src = rawMetreHeights;
-            int n = src.GetLength(0);
-            // Field initializers don't run for new serialized fields on existing
-            // scene components, so 0 can show up here — treat it as the default.
-            int g = physicsMeshResolution < 65 ? 513 : physicsMeshResolution;
-            g = Mathf.Min(g, n);
-
-            float size = terrainSize;
-            float half = size * 0.5f;
-            float cell = size / (n - 1);
-            float cellG = cell * (n - 1) / (g - 1);
-
-            var verts = new Vector3[g * g];
-            var tris = new int[(g - 1) * (g - 1) * 6];
-            int idx = 0;
-            var h = new float[g, g];
-            for (int z = 0; z < g; z++)
-            {
-                int fz = Mathf.RoundToInt((n - 1) * (float)z / (g - 1));
-                for (int x = 0; x < g; x++)
-                {
-                    int fx = Mathf.RoundToInt((n - 1) * (float)x / (g - 1));
-                    h[x, z] = src[fx, fz];
-                    verts[z * g + x] = new Vector3(-half + x * cellG, src[fx, fz], -half + z * cellG);
-                }
-            }
-            for (int z = 0; z < g - 1; z++)
-            {
-                for (int x = 0; x < g - 1; x++)
-                {
-                    int i0 = z * g + x, i1 = z * g + x + 1, i2 = (z + 1) * g + x, i3 = (z + 1) * g + x + 1;
-                    tris[idx++] = i0; tris[idx++] = i2; tris[idx++] = i1;
-                    tris[idx++] = i1; tris[idx++] = i2; tris[idx++] = i3;
-                }
-            }
-            var mesh = new Mesh { name = "TerrainPhysics" };
-            mesh.SetVertices(verts);
-            // Unity 6000.3 silently clamps script-built index buffers to ushort
-            // range (any index > 65535 wraps/truncates, corrupting the mesh).
-            // Request a UInt32 index buffer BEFORE setting triangles.
-            mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
-            mesh.SetTriangles(tris, 0, true);
-            mesh.RecalculateNormals();
-            return mesh;
+            if (Application.isPlaying) Destroy(obj);
+            else DestroyImmediate(obj);
         }
 
-        private void ApplySurfaceAppearance(TerrainData data)
+        // ============================= SURFACE APPEARANCE =============================
+
+        /// <summary>
+        /// Procedural grass / rock / snow splat map: snow on the peaks, rock on steep
+        /// slopes and mid elevations, grass elsewhere, with noise-broken borders.
+        /// </summary>
+        private void ApplySurfaceAppearance(TerrainData data, float[,] metres, float cell, float relief)
         {
-            var grass = MakeTerrainLayer("ProcGrass", new Color(0.24f, 0.36f, 0.16f), new Color(0.31f, 0.45f, 0.20f), seed: 1);
-            var rock = MakeTerrainLayer("ProcRock", new Color(0.36f, 0.33f, 0.30f), new Color(0.46f, 0.43f, 0.40f), seed: 2);
-            var snow = MakeTerrainLayer("ProcSnow", new Color(0.82f, 0.84f, 0.88f), new Color(0.92f, 0.93f, 0.96f), seed: 3);
-            data.treePrototypes = new TreePrototype[0];
+            var grass = MakeTerrainLayer("ProcGrass", new Color(0.24f, 0.36f, 0.16f), new Color(0.31f, 0.45f, 0.20f), 1);
+            var rock = MakeTerrainLayer("ProcRock", new Color(0.36f, 0.33f, 0.30f), new Color(0.46f, 0.43f, 0.40f), 2);
+            var snow = MakeTerrainLayer("ProcSnow", new Color(0.82f, 0.84f, 0.88f), new Color(0.92f, 0.93f, 0.96f), 3);
+            data.terrainLayers = new[] { grass, rock, snow };
 
-            var layers = new[] { grass, rock, snow };
-            data.terrainLayers = layers;
-
-            // Splat control: grass low, rock on mids, snow on peaks (with noise-broken borders).
-            int texRes = 512;
-            float[,] hmap = data.GetHeights(0, 0, data.heightmapResolution, data.heightmapResolution);
-            var px = new Color[texRes * texRes];
-            for (int y = 0; y < texRes; y++)
+            const int texRes = 512;
+            data.alphamapResolution = texRes;
+            int res = metres.GetLength(0);
+            float[,,] alpha = new float[texRes, texRes, 3]; // [z, x, layer]
+            for (int az = 0; az < texRes; az++)
             {
-                for (int x = 0; x < texRes; x++)
+                int sz = Mathf.Clamp(Mathf.RoundToInt((az + 0.5f) / texRes * (res - 1)), 1, res - 2);
+                for (int ax = 0; ax < texRes; ax++)
                 {
-                    int sx = x * data.heightmapResolution / texRes;
-                    int sy = y * data.heightmapResolution / texRes;
-                    float h = hmap[sx, sy];
-                    float n = Noise01(x * 0.13f, y * 0.13f, 7);
+                    int sx = Mathf.Clamp(Mathf.RoundToInt((ax + 0.5f) / texRes * (res - 1)), 1, res - 2);
+                    float h = metres[sz, sx] / relief;
+                    float dhdx = (metres[sz, sx + 1] - metres[sz, sx - 1]) / (2f * cell);
+                    float dhdz = (metres[sz + 1, sx] - metres[sz - 1, sx]) / (2f * cell);
+                    float slopeDeg = Mathf.Atan(Mathf.Sqrt(dhdx * dhdx + dhdz * dhdz)) * Mathf.Rad2Deg;
+
+                    float n = Mathf.PerlinNoise(ax * 0.0065f + 95.9f, az * 0.0065f + 51.1f);
                     float snowLine = 0.62f + (n - 0.5f) * 0.08f;
-                    float rockLine = 0.30f + (n - 0.5f) * 0.10f;
-                    // channels: r=grass g=rock b=snow, a=unused(weight)
+                    float rockLine = 0.34f + (n - 0.5f) * 0.10f;
+
                     float snowW = Mathf.Clamp01((h - snowLine) / 0.06f);
-                    float rockW = Mathf.Clamp01((h - rockLine) / 0.06f) * (1f - snowW);
+                    float rockW = Mathf.Max(Mathf.Clamp01((h - rockLine) / 0.08f), Mathf.InverseLerp(14f, 28f, slopeDeg));
+                    rockW *= 1f - snowW;
                     float grassW = Mathf.Clamp01(1f - rockW - snowW);
-                    float tot = Mathf.Max(grassW + rockW + snowW, 0.0001f);
-                    px[y * texRes + x] = new Color(grassW / tot, rockW / tot, snowW / tot, 1f);
+                    float total = Mathf.Max(grassW + rockW + snowW, 0.0001f);
+
+                    alpha[az, ax, 0] = grassW / total;
+                    alpha[az, ax, 1] = rockW / total;
+                    alpha[az, ax, 2] = snowW / total;
                 }
             }
-            float[,,] alpha = new float[texRes, texRes, layers.Length];
-            for (int y = 0; y < texRes; y++)
-                for (int x = 0; x < texRes; x++)
-                {
-                    Color c = px[y * texRes + x];
-                    alpha[y, x, 0] = c.r; // grass
-                    alpha[y, x, 1] = c.g; // rock
-                    alpha[y, x, 2] = c.b; // snow
-                }
             data.SetAlphamaps(0, 0, alpha);
         }
 
-        private TerrainLayer MakeTerrainLayer(string name, Color baseC, Color detailC, int seed)
+        private TerrainLayer MakeTerrainLayer(string layerName, Color baseC, Color detailC, int seed)
         {
-            var tex = MakeNoiseTexture(name + "_base", baseC, detailC, seed, 256, 24f);
             var layer = new TerrainLayer();
-            layer.diffuseTexture = tex;
+            layer.diffuseTexture = MakeNoiseTexture(layerName + "_base", baseC, detailC, seed, 256);
             layer.tileSize = new Vector2(20f, 20f);
             return layer;
         }
 
-        private Texture2D MakeNoiseTexture(string name, Color a, Color b, int seed, int size, float scale)
+        private Texture2D MakeNoiseTexture(string texName, Color a, Color b, int seed, int size)
         {
             var tex = new Texture2D(size, size, TextureFormat.RGBA32, true);
+            tex.name = texName;
             tex.wrapMode = TextureWrapMode.Repeat;
             tex.filterMode = FilterMode.Bilinear;
             tex.anisoLevel = 4;
-            var px = new Color[size * size];
+            tex.hideFlags = HideFlags.DontSave;
+
+            // Coarse random grid (wrapping, so the tile repeats seamlessly), bilinear
+            // upsampled, plus per-pixel jitter for cheap variation.
             var rnd = new System.Random(seed);
-            // coarse random grid, bilinear upsampled + jitter for cheap variation
-            int g = 16;
-            float[,] grid = new float[g + 1, g + 1];
-            for (int i = 0; i <= g; i++)
-                for (int j = 0; j <= g; j++)
+            const int g = 16;
+            float[,] grid = new float[g, g];
+            for (int i = 0; i < g; i++)
+                for (int j = 0; j < g; j++)
                     grid[i, j] = (float)rnd.NextDouble();
+
+            var px = new Color[size * size];
             for (int y = 0; y < size; y++)
             {
                 for (int x = 0; x < size; x++)
                 {
                     float fx = (float)x / size * g;
                     float fy = (float)y / size * g;
-                    int ix = Mathf.Min(Mathf.FloorToInt(fx), g - 1);
-                    int iy = Mathf.Min(Mathf.FloorToInt(fy), g - 1);
-                    float tx = fx - ix, ty = fy - iy;
-                    float v = Mathf.Lerp(Mathf.Lerp(grid[ix, iy], grid[ix + 1, iy], tx),
-                                         Mathf.Lerp(grid[ix, iy + 1], grid[ix + 1, iy + 1], tx), ty);
-                    float j = (float)rnd.NextDouble() * 0.15f;
-                    v = Mathf.Clamp01(v * (1f - j * 0.5f) + j);
+                    int ix = Mathf.FloorToInt(fx) % g;
+                    int iy = Mathf.FloorToInt(fy) % g;
+                    int ix1 = (ix + 1) % g;
+                    int iy1 = (iy + 1) % g;
+                    float tx = fx - Mathf.Floor(fx);
+                    float ty = fy - Mathf.Floor(fy);
+                    float v = Mathf.Lerp(Mathf.Lerp(grid[ix, iy], grid[ix1, iy], tx),
+                                         Mathf.Lerp(grid[ix, iy1], grid[ix1, iy1], tx), ty);
+                    float jitter = (float)rnd.NextDouble() * 0.15f;
+                    v = Mathf.Clamp01(v * (1f - jitter * 0.5f) + jitter);
                     px[y * size + x] = Color.Lerp(a, b, v);
                 }
             }
             tex.SetPixels(px);
             tex.Apply(true);
-            tex.name = name;
-            tex.hideFlags = HideFlags.DontSave | HideFlags.NotEditable;
             return tex;
         }
 
-        private float Noise01(float x, float y, int seed)
-        {
-            float n = Mathf.PerlinNoise(x * 0.05f + seed * 13.7f, y * 0.05f + seed * 7.3f);
-            return n;
-        }
+        // ============================= HEIGHT SHAPING =============================
 
-        /// <summary>Flatten circular landing areas and blend the rims.</summary>
-        private void FlattenPlates(float[,] heights, float cell, float halfSize)
+        /// <summary>Flattens a circular landing area to <paramref name="targetH"/> and blends the rim.</summary>
+        private void FlattenDisc(float[,] metres, float cell, float half, Vector2 centerWorld, float targetH)
         {
-            FlattenDisc(heights, cell, halfSize, originPlate, plateHeight);
-            FlattenDisc(heights, cell, halfSize, destPlate, plateHeight);
-        }
+            int res = metres.GetLength(0);
+            int cx = Mathf.RoundToInt((centerWorld.x + half) / cell);
+            int cz = Mathf.RoundToInt((centerWorld.y + half) / cell);
+            int rBlend = Mathf.CeilToInt(plateBlendRadius / cell) + 1;
+            float blendWidth = Mathf.Max(plateBlendRadius - plateRadius, 0.01f);
 
-        private void FlattenDisc(float[,] heights, float cell, float halfSize, Vector2 centerWorld, float targetH)
-        {
-            int res = heightResolution;
-            int cx = Mathf.RoundToInt((centerWorld.x + halfSize) / cell);
-            int cy = Mathf.RoundToInt((centerWorld.y + halfSize) / cell);
-            int rIn = Mathf.CeilToInt(plateRadius / cell);
-            int rBlend = Mathf.CeilToInt(plateBlendRadius / cell);
-
-            for (int y = cy - rBlend; y <= cy + rBlend; y++)
+            for (int zi = cz - rBlend; zi <= cz + rBlend; zi++)
             {
-                if (y < 0 || y >= res) continue;
-                for (int x = cx - rBlend; x <= cx + rBlend; x++)
+                if (zi < 0 || zi >= res) continue;
+                for (int xi = cx - rBlend; xi <= cx + rBlend; xi++)
                 {
-                    if (x < 0 || x >= res) continue;
-                    float dx = (x - cx) * cell;
-                    float dz = (y - cy) * cell;
+                    if (xi < 0 || xi >= res) continue;
+                    float dx = -half + xi * cell - centerWorld.x;
+                    float dz = -half + zi * cell - centerWorld.y;
                     float dist = Mathf.Sqrt(dx * dx + dz * dz);
                     if (dist > plateBlendRadius) continue;
 
-                    float t;
-                    if (dist <= plateRadius) t = 0f;               // fully flat
-                    else t = Mathf.SmoothStep(0f, 1f, (dist - plateRadius) / (plateBlendRadius - plateRadius));
-                    heights[x, y] = Mathf.Lerp(targetH, heights[x, y], t);
+                    float t = dist <= plateRadius ? 0f : Mathf.SmoothStep(0f, 1f, (dist - plateRadius) / blendWidth);
+                    metres[zi, xi] = Mathf.Lerp(targetH, metres[zi, xi], t);
                 }
             }
         }
 
-        private float FractalNoise(float wx, float wz, float[] freq, float[] amp, Vector2Int[] off)
+        private float FractalNoise(float wx, float wz, float[] freq, float[] amp, Vector2[] off)
         {
             float sum = 0f;
             for (int o = 0; o < freq.Length; o++)
-            {
-                Vector2 p = new Vector2(wx * freq[o], wz * freq[o]) + off[o];
-                sum += ValueNoise(p) * amp[o];
-            }
-            // Normalize roughly to -1..1
-            return sum * 0.7f;
+                sum += ValueNoise(wx * freq[o] + off[o].x, wz * freq[o] + off[o].y) * amp[o];
+            return sum * 0.7f; // roughly -1..1
         }
 
-        private float ValueNoise(Vector2 p)
+        private float ValueNoise(float px, float pz)
         {
-            int xi = Mathf.FloorToInt(p.x);
-            int zi = Mathf.FloorToInt(p.y);
-            float xf = p.x - xi;
-            float zf = p.y - zi;
+            int xi = Mathf.FloorToInt(px);
+            int zi = Mathf.FloorToInt(pz);
+            float xf = px - xi;
+            float zf = pz - zi;
             float u = xf * xf * (3f - 2f * xf);
             float v = zf * zf * (3f - 2f * zf);
 
-            float a = Hash01(xi, zi);
-            float b = Hash01(xi + 1, zi);
-            float c = Hash01(xi, zi + 1);
-            float d = Hash01(xi + 1, zi + 1);
-
-            float ab = Mathf.Lerp(a, b, u);
-            float cd = Mathf.Lerp(c, d, u);
-            float n = Mathf.Lerp(ab, cd, v);
-            return n * 2f - 1f; // -1..1
+            float ab = Mathf.Lerp(Hash01(xi, zi), Hash01(xi + 1, zi), u);
+            float cd = Mathf.Lerp(Hash01(xi, zi + 1), Hash01(xi + 1, zi + 1), u);
+            return Mathf.Lerp(ab, cd, v) * 2f - 1f; // -1..1
         }
 
         private float Hash01(int x, int z)

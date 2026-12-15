@@ -4,244 +4,181 @@ using UnityEngine.InputSystem;
 namespace LogisticCaptain
 {
     /// <summary>
-    /// Pilot input for helicopter: joystick (or keyboard/mouse fallback), mapped to
-    /// real heli controls with heli-appropriate response shaping:
-    ///   - Collective lever: joystick trigger / axis Y, or LShift (up) / LCtrl (down) rate keys
-    ///   - Cyclic (tilt disc): joystick X/Y with auto-centering spring, or WASD/arrows
-    ///   - Tail rotor pedals (yaw): joystick twist (Z), or Q/E keys
-    /// All commands are exponentially smoothed and rate-limited like real hydraulics.
+    /// Pilot input, mapped to real helicopter controls.
+    ///
+    /// Keyboard
+    ///   W / S or Up / Down     cyclic forward / back
+    ///   A / D or Left / Right  cyclic left / right
+    ///   Q / E                  pedals (yaw left / right)
+    ///   Left Shift / Left Ctrl collective up / down (the lever stays where you leave it)
+    ///   Mouse wheel            fine collective
+    ///   T                      toggle SAS mode (attitude hold / rate command)
+    ///   K                      engine master (shut down in flight to practise autorotation)
+    ///   R                      restart from the origin pad
+    ///
+    /// Gamepad
+    ///   Left stick             cyclic
+    ///   Right stick X          pedals
+    ///   Right / left trigger   collective up / down
+    ///   Y (north)              toggle SAS mode
+    ///   Start                  restart
+    ///
+    /// Joystick (flight stick)
+    ///   Stick                  cyclic
+    ///   Twist                  pedals
+    ///   Hat up / down          collective up / down
     /// </summary>
     public class FlightControls : MonoBehaviour
     {
         [Header("References")]
         public HelicopterFlightModel flightModel;
-        public FlightState state;
-        public Transform chaseCamera; // optional external camera rig
 
-        [Header("Response shaping")]
-        public float cyclicRate = 1.6f;     // full-deflection travel per second
-        public float pedalRate = 2.2f;
-        public float collectiveRate = 0.55f; // full lever travel per second
-        public float smoothing = 12f;       // exponential smoothing 1/s on raw axes
+        [Header("Keyboard response")]
+        [Tooltip("How fast a held key moves the stick, in full deflections per second.")]
+        public float keyStickRate = 3.0f;
+        [Tooltip("How fast the stick re-centres when the key is released.")]
+        public float keyCenterRate = 4.0f;
+        [Tooltip("Collective lever travel per second while the key is held.")]
+        public float collectiveLeverRate = 0.35f;
 
-        [Header("Keyboard sensitivity")]
-        public float keyCyclicStep = 3.2f; // 1/s deflection gain for held keys
+        [Header("Analog response")]
+        [Range(0f, 0.3f)] public float stickDeadzone = 0.08f;
+        [Range(0f, 1f)] public float stickExpo = 0.35f;
 
-        public enum CyclicMode { TiltRate, AttitudeHold }
+        // Live commands, also read by the HUD.
+        [System.NonSerialized] public float cyclicPitch;   // -1..1, + = forward
+        [System.NonSerialized] public float cyclicRoll;    // -1..1, + = right
+        [System.NonSerialized] public float pedal;         // -1..1, + = nose right
+        [System.NonSerialized] public float collective;    // 0..1
+        [System.NonSerialized] public string activeDeviceName = "Keyboard";
 
-        [Header("Autopilot")]
-        public CyclicMode cyclicMode = CyclicMode.TiltRate;
-        public float autoLevelPitch = 6f;   // deg nose-down attitude autopilot targets
-        public float autoLevelRoll = 0f;
-
-        // Live smoothed commands (-1..1)
-        public float cyclicPitch;
-        public float cyclicRoll;
-        public float pedal;
-        public float collective; // 0..1
-
-        // Detected device info for HUD
-        public string activeDeviceName = "Keyboard";
-        public bool usingJoystick;
-
-        private Gamepad joystick;
-        private Joystick rawJoystick;
-        private bool triggerLatch;
+        private float keyPitch, keyRoll, keyPedal;
 
         private void Start()
         {
-            if (flightModel == null) flightModel = FindObjectOfType<HelicopterFlightModel>();
-            if (state == null) state = FindObjectOfType<FlightState>();
-            collective = 0f;
+            if (flightModel == null) flightModel = GetComponent<HelicopterFlightModel>();
+            if (flightModel == null) flightModel = FindFirstObjectByType<HelicopterFlightModel>();
+            if (FlightState.Instance != null) FlightState.Instance.OnRestart += HandleRestart;
+        }
+
+        private void OnDestroy()
+        {
+            if (FlightState.Instance != null) FlightState.Instance.OnRestart -= HandleRestart;
+        }
+
+        private void HandleRestart()
+        {
+            cyclicPitch = cyclicRoll = pedal = collective = 0f;
+            keyPitch = keyRoll = keyPedal = 0f;
         }
 
         private void Update()
         {
-            KickWatch.Probe("FC.Update");
-            DetectDevice();
-            ReadRaw(out float rawCycPitch, out float rawCycRoll, out float rawPedal, out float rawColl);
-            Shape(rawCycPitch, out rawCycPitch);
-            Shape(rawCycRoll, out rawCycRoll);
-            Shape(rawPedal, out rawPedal);
+            if (flightModel == null) return;
+            float dt = Time.unscaledDeltaTime;
 
-            // Smoothing
-            float k = 1f - Mathf.Exp(-smoothing * Time.unscaledDeltaTime);
-            cyclicPitch = Mathf.Lerp(cyclicPitch, rawCycPitch, k);
-            cyclicRoll = Mathf.Lerp(cyclicRoll, rawCycRoll, k);
-            pedal = Mathf.Lerp(pedal, rawPedal, k);
-            collective = Mathf.Clamp01(Mathf.Lerp(collective, Mathf.Clamp01(rawColl), k));
+            float analogPitch = 0f, analogRoll = 0f, analogPedal = 0f, collectiveRate = 0f;
+            bool toggleSas = false, toggleEngine = false, restart = false;
+            activeDeviceName = "Keyboard";
 
-            // Optional: attitude-hold autopilot on top of pilot cyclic (stability augmentation)
-            float cmdPitch = cyclicPitch, cmdRoll = cyclicRoll;
-            if (cyclicMode == CyclicMode.AttitudeHold && flightModel != null)
-            {
-                Transform t = flightModel.transform;
-                Vector3 e = t.localEulerAngles;
-                float pitch = NormalizeDeg(e.x); // + = nose up (Unity localEuler x)
-                float roll = t.InverseTransformDirection(t.right).y * 45f; // rough bank readout
-
-                float pitchErr = (autoLevelPitch + -cyclicPitch * 25f) - (-pitch); // err in tilt terms
-                float rollErr = (autoLevelRoll + -cyclicRoll * 25f) - roll;
-                cmdPitch = Mathf.Clamp(pitchErr * 0.06f, -1f, 1f);
-                cmdRoll = Mathf.Clamp(rollErr * 0.06f, -1f, 1f);
-            }
-
-            flightModel.cyclicPitchCmd = cmdPitch;
-            flightModel.cyclicRollCmd = cmdRoll;
-            flightModel.pedalCmd = pedal;
-            flightModel.collectiveCmd = collective;
-
-            // Engine master toggle (K key)
-            if (Keyboard.current != null && Keyboard.current.kKey.wasPressedThisFrame && flightModel != null)
-                flightModel.engineMaster = !flightModel.engineMaster;
-
-            if (Keyboard.current != null && Keyboard.current.rKey.wasPressedThisFrame)
-                flightModel.Restart();
-        }
-
-        private void DetectDevice()
-        {
-            // Prefer a real Gamepad; fall back to a generic joystick (has twist axis).
-            Gamepad[] pads = Gamepad.all.ToArray();
-            if (pads.Length > 0)
-            {
-                if (joystick == null || joystick.path != pads[0].path)
-                {
-                    joystick = pads[0];
-                    activeDeviceName = $"Gamepad: {joystick.displayName}";
-                    usingJoystick = true;
-                }
-            }
-            else
-            {
-                Joystick[] sticks = Joystick.all.ToArray();
-                if (sticks.Length > 0)
-                {
-                    if (rawJoystick == null || rawJoystick.path != sticks[0].path)
-                    {
-                        rawJoystick = sticks[0];
-                        activeDeviceName = $"Joystick: {rawJoystick.displayName}";
-                        usingJoystick = true;
-                    }
-                }
-                else if (usingJoystick)
-                {
-                    joystick = null; rawJoystick = null;
-                    usingJoystick = false;
-                    activeDeviceName = "Keyboard";
-                }
-            }
-        }
-
-        private void ReadRaw(out float cycPitch, out float cycRoll, out float pedalOut, out float collOut)
-        {
-            cycPitch = cycRoll = pedalOut = 0f;
-            collOut = collective;
-
-            var dz = new Vector2(0.07f, 0.07f);
-
-            if (usingJoystick && joystick != null)
-            {
-                Vector2 stick = joystick.leftStick.ReadValue();
-                cycRoll = ApplyDeadzone(stick.x, dz.x);
-                cycPitch = ApplyDeadzone(-stick.y, dz.y); // stick forward = nose down
-
-                // Pedals: D-pad left/right (Input System 1.16 DpadControl has no twist on Gamepad).
-                Vector2 hat = joystick.dpad.ReadValue();
-                pedalOut = ApplyDeadzone(-hat.x, dz.x); // stick-left = nose-left
-
-                // Collective: right trigger raises, left trigger lowers (throttle quadrant).
-                float trig = joystick.rightTrigger.ReadValue();   // float 0..1
-                float brake = joystick.leftTrigger.ReadValue();   // float 0..1
-                if (trig > 0.02f || brake > 0.02f)
-                    collOut = Mathf.Clamp01(trig - brake);
-            }
-            else if (usingJoystick && rawJoystick != null)
-            {
-                // Generic joystick fallback (Unity's Joystick device): stick + twist + triggers.
-                Vector2 stick = rawJoystick.stick.ReadValue();
-                cycRoll = ApplyDeadzone(stick.x, dz.x);
-                cycPitch = ApplyDeadzone(-stick.y, dz.y);
-                float twist = rawJoystick.twist.ReadValue();
-                pedalOut = Mathf.Abs(twist) > 0.05f ? twist : ApplyDeadzone(-rawJoystick.hatswitch.ReadValue().x, dz.x);
-                float trig = rawJoystick.trigger.ReadValue();
-                if (trig > 0.02f) collOut = Mathf.Clamp01(trig);
-            }
-
-            // Keyboard fallback / augment
-            var kb = Keyboard.current;
+            // ---- Keyboard: held keys travel the stick, release re-centres it ----
+            Keyboard kb = Keyboard.current;
+            float pitchKey = 0f, rollKey = 0f, pedalKey = 0f;
             if (kb != null)
             {
-                float kPitch = 0f, kRoll = 0f, kPedal = 0f;
-                if (kb.wKey.isPressed || kb.upArrowKey.isPressed) kPitch += 1f;
-                if (kb.sKey.isPressed || kb.downArrowKey.isPressed) kPitch -= 1f;
-                if (kb.dKey.isPressed || kb.rightArrowKey.isPressed) kRoll += 1f;
-                if (kb.aKey.isPressed || kb.leftArrowKey.isPressed) kRoll -= 1f;
-                if (kb.eKey.isPressed) kPedal += 1f;
-                if (kb.qKey.isPressed) kPedal -= 1f;
+                if (kb.wKey.isPressed || kb.upArrowKey.isPressed) pitchKey += 1f;
+                if (kb.sKey.isPressed || kb.downArrowKey.isPressed) pitchKey -= 1f;
+                if (kb.dKey.isPressed || kb.rightArrowKey.isPressed) rollKey += 1f;
+                if (kb.aKey.isPressed || kb.leftArrowKey.isPressed) rollKey -= 1f;
+                if (kb.eKey.isPressed) pedalKey += 1f;
+                if (kb.qKey.isPressed) pedalKey -= 1f;
 
-                cycPitch = Mathf.Clamp(cycPitch + kPitch * keyCyclicStep * Time.unscaledDeltaTime, -1f, 1f);
-                cycRoll = Mathf.Clamp(cycRoll + kRoll * keyCyclicStep * Time.unscaledDeltaTime, -1f, 1f);
-                pedalOut = Mathf.Clamp(pedalOut + kPedal * keyCyclicStep * Time.unscaledDeltaTime, -1f, 1f);
+                if (kb.leftShiftKey.isPressed) collectiveRate += 1f;
+                if (kb.leftCtrlKey.isPressed) collectiveRate -= 1f;
 
-                // No input: ease cyclic back to center (self-centering spring simulation)
-                if (kPitch == 0f && kRoll == 0f && !usingJoystick)
-                {
-                    cycPitch = Mathf.MoveTowards(cycPitch, 0f, keyCyclicStep * 1.4f * Time.unscaledDeltaTime);
-                    cycRoll = Mathf.MoveTowards(cycRoll, 0f, keyCyclicStep * 1.4f * Time.unscaledDeltaTime);
-                }
-                if (kPedal == 0f)
-                    pedalOut = Mathf.MoveTowards(pedalOut, 0f, keyCyclicStep * 1.4f * Time.unscaledDeltaTime);
+                toggleSas |= kb.tKey.wasPressedThisFrame;
+                toggleEngine |= kb.kKey.wasPressedThisFrame;
+                restart |= kb.rKey.wasPressedThisFrame;
+            }
+            keyPitch = TravelKey(keyPitch, pitchKey, dt);
+            keyRoll = TravelKey(keyRoll, rollKey, dt);
+            keyPedal = TravelKey(keyPedal, pedalKey, dt);
 
-                // Collective: LShift raises, LCtrl lowers (like a friction lever)
-                if (kb.leftShiftKey.isPressed) collOut += collectiveRate * Time.unscaledDeltaTime;
-                if (kb.leftCtrlKey.isPressed) collOut -= collectiveRate * 1.1f * Time.unscaledDeltaTime;
+            // ---- Gamepad ----
+            Gamepad pad = Gamepad.current;
+            if (pad != null)
+            {
+                Vector2 left = pad.leftStick.ReadValue();
+                Vector2 rightStick = pad.rightStick.ReadValue();
+                analogRoll += Shape(left.x);
+                analogPitch += Shape(left.y);          // stick forward = nose down
+                analogPedal += Shape(rightStick.x);
+                collectiveRate += pad.rightTrigger.ReadValue() - pad.leftTrigger.ReadValue();
 
-                if ((kb.cKey.wasPressedThisFrame)) // recenter collective
-                    collOut = 0f;
+                toggleSas |= pad.buttonNorth.wasPressedThisFrame;
+                restart |= pad.startButton.wasPressedThisFrame;
+                if (left.sqrMagnitude > 0.04f || rightStick.sqrMagnitude > 0.04f)
+                    activeDeviceName = "Gamepad";
             }
 
-            // Mouse: wheel adjusts collective slightly (fine trim); right-drag steers cyclic
-            var mouse = Mouse.current;
+            // ---- Flight stick ----
+            Joystick stick = Joystick.current;
+            if (stick != null)
+            {
+                Vector2 s = stick.stick.ReadValue();
+                analogRoll += Shape(s.x);
+                analogPitch += Shape(s.y);
+                if (stick.twist != null) analogPedal += Shape(stick.twist.ReadValue());
+                if (stick.hatswitch != null) collectiveRate += stick.hatswitch.ReadValue().y;
+                if (s.sqrMagnitude > 0.04f) activeDeviceName = "Joystick";
+            }
+
+            // ---- Mouse wheel: fine collective ----
+            Mouse mouse = Mouse.current;
             if (mouse != null)
             {
                 float wheel = mouse.scroll.ReadValue().y;
-                if (Mathf.Abs(wheel) > 0.1f)
-                    collOut = Mathf.Clamp01(collOut) + Mathf.Sign(wheel) * 0.02f;
-
-                if (mouse.rightButton.isPressed)
-                {
-                    Vector2 m = mouse.delta.ReadValue();
-                    cycRoll = Mathf.Clamp(cycRoll + m.x * 0.006f, -1f, 1f);
-                    cycPitch = Mathf.Clamp(cycPitch - m.y * 0.006f, -1f, 1f);
-                }
+                if (Mathf.Abs(wheel) > 0.01f)
+                    collective += Mathf.Sign(wheel) * 0.02f;
             }
 
-            collOut = Mathf.Clamp01(collOut);
-            cycPitch = Mathf.Clamp(cycPitch, -1f, 1f);
-            cycRoll = Mathf.Clamp(cycRoll, -1f, 1f);
-            pedalOut = Mathf.Clamp(pedalOut, -1f, 1f);
+            cyclicPitch = Mathf.Clamp(keyPitch + analogPitch, -1f, 1f);
+            cyclicRoll = Mathf.Clamp(keyRoll + analogRoll, -1f, 1f);
+            pedal = Mathf.Clamp(keyPedal + analogPedal, -1f, 1f);
+            collective = Mathf.Clamp01(collective + Mathf.Clamp(collectiveRate, -1f, 1f) * collectiveLeverRate * dt);
 
-            state.collective = collOut; // quick visual feedback pre-physics
+            if (restart)
+            {
+                if (MissionManager.Instance != null) MissionManager.Instance.Restart();
+                else flightModel.Restart();
+                return; // commands were zeroed by the restart
+            }
+            if (toggleSas) flightModel.ToggleSasMode();
+            if (toggleEngine) flightModel.ToggleEngine();
+
+            flightModel.cyclicPitchCmd = cyclicPitch;
+            flightModel.cyclicRollCmd = cyclicRoll;
+            flightModel.pedalCmd = pedal;
+            flightModel.collectiveCmd = collective;
         }
 
-        private static float ApplyDeadzone(float v, float dz)
+        /// <summary>Moves a key-driven axis toward its held target, or back to centre.</summary>
+        private float TravelKey(float current, float target, float dt)
         {
-            if (Mathf.Abs(v) <= dz) return 0f;
-            float s = Mathf.Sign(v);
-            return s * (Mathf.Abs(v) - dz) / (1f - dz);
+            float rate = Mathf.Approximately(target, 0f) ? keyCenterRate : keyStickRate;
+            // Reversing direction passes through centre at the faster rate.
+            if (target != 0f && Mathf.Sign(target) != Mathf.Sign(current) && current != 0f) rate = keyCenterRate + keyStickRate;
+            return Mathf.MoveTowards(current, target, rate * dt);
         }
 
-        private void Shape(float input, out float outp)
+        /// <summary>Deadzone plus expo: fine control near centre, full travel at the stop.</summary>
+        private float Shape(float v)
         {
-            // Cubic response: fine control near center
-            outp = Mathf.Sign(input) * Mathf.Lerp(Mathf.Abs(input), Mathf.Abs(input) * Mathf.Abs(input) * Mathf.Abs(input), 0.35f);
-        }
-
-        private static float NormalizeDeg(float deg)
-        {
-            if (deg > 180f) deg -= 360f;
-            return deg;
+            float mag = Mathf.Abs(v);
+            if (mag <= stickDeadzone) return 0f;
+            mag = (mag - stickDeadzone) / (1f - stickDeadzone);
+            mag = Mathf.Lerp(mag, mag * mag * mag, stickExpo);
+            return Mathf.Sign(v) * mag;
         }
     }
 }

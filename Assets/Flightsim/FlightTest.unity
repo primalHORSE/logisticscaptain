@@ -152,10 +152,11 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: ebe8801c01a672e629b8f4726a97f883, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.HelicopterVisual
-  rotorVisualSpeedScale: 1
+  rotorVisualDegPerSec: 1100
   spinVisuals: 1
-  mainRotorDisc: {fileID: 0}
-  discColor: {r: 0.6, g: 0.6, b: 0.6, a: 0}
+  bodyColor: {r: 0.15, g: 0.35, b: 0.75, a: 1}
+  trimColor: {r: 0.12, g: 0.12, b: 0.13, a: 1}
+  glassColor: {r: 0.05, g: 0.08, b: 0.12, a: 1}
 --- !u!114 &13513382
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -169,22 +170,11 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.FlightControls
   flightModel: {fileID: 0}
-  state: {fileID: 0}
-  chaseCamera: {fileID: 0}
-  cyclicRate: 1.6
-  pedalRate: 2.2
-  collectiveRate: 0.55
-  smoothing: 12
-  keyCyclicStep: 3.2
-  cyclicMode: 0
-  autoLevelPitch: 6
-  autoLevelRoll: 0
-  cyclicPitch: 0
-  cyclicRoll: 0
-  pedal: 0
-  collective: 0
-  activeDeviceName: Keyboard
-  usingJoystick: 0
+  keyStickRate: 3
+  keyCenterRate: 4
+  collectiveLeverRate: 0.35
+  stickDeadzone: 0.08
+  stickExpo: 0.35
 --- !u!114 &13513383
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -198,63 +188,9 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.HelicopterFlightModel
   state: {fileID: 0}
-  cfg:
-    mass: 1250
-    inertiaYaw: 2200
-    inertiaPitch: 3200
-    inertiaRoll: 3000
-    cgOffset: {x: 0, y: 0.35, z: 0.15}
-    rotorRadius: 5.15
-    rotorRPMNominal: 390
-    maxThrust: 19500
-    rotorInertia: 1600
-    cyclicTiltMaxPitch: 24
-    cyclicTiltMaxRoll: 22
-    cyclicAuthority: 2.6
-    engineMaxPower: 900
-    idlePowerFraction: 0.1
-    engineSpoolRate: 0.5
-    governorResponse: 4
-    dragAreaFwd: 1.9
-    dragAreaSide: 5
-    dragAreaVert: 8
-    rotorProfileDragCoef: 0.011
-    bladeFlappingDragGain: 0.0038
-    rotorBladeDragCoef: 0.00015
-    tailBoomLength: 3.6
-    tailRotorEfficiency: 0.6
-    yawDamping: 0.85
-    pitchRollStiffness: 0.06
-    attitudeRateDamping: 0.12
-    yawSasTrim: 0.9
-    yawSasRateGain: 0.6
-    airDensitySeaLevel: 1.225
-    atmosphereScaleHeight: 8500
-    groundEffectRange: 2
-    groundEffectBonus: 0.2
-    gravity: 9.81
-    gearHeight: 0.95
-    gearStiffness: 90000
-    gearDamping: 9000
-    skidFrictionMu: 0.55
-    gearPoints:
-    - {x: 1.35, y: -0.95, z: -1.15}
-    - {x: -1.35, y: -0.95, z: -1.15}
-    - {x: 1.35, y: -0.95, z: 1.35}
-    - {x: -1.35, y: -0.95, z: 1.35}
-    stallWarningRPM: 0.9
-    maxIAS: 75
-    crashImpactSpeed: 8
-    landingMaxSinkSpeed: 2.4
-    autorotationRPMMin: 0.55
-  subSteps: 4
+  physicsSubsteps: 8
   simEnabled: 1
-  collectiveCmd: 0
-  cyclicPitchCmd: 0
-  cyclicRollCmd: 0
-  pedalCmd: 0
-  engineMaster: 1
-  recordDebugSamples: 0
+  sasMode: 0
 --- !u!114 &13513384
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -269,77 +205,82 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.FlightState
   config:
     mass: 1250
-    inertiaYaw: 2200
     inertiaPitch: 3200
-    inertiaRoll: 3000
-    cgOffset: {x: 0, y: 0.35, z: 0.15}
+    inertiaYaw: 2600
+    inertiaRoll: 1100
     rotorRadius: 5.15
     rotorRPMNominal: 390
     maxThrust: 19500
-    rotorInertia: 1600
-    cyclicTiltMaxPitch: 24
-    cyclicTiltMaxRoll: 22
-    cyclicAuthority: 2.6
-    engineMaxPower: 900
-    idlePowerFraction: 0.1
-    engineSpoolRate: 0.5
-    governorResponse: 4
-    dragAreaFwd: 1.9
+    flatPitchThrustFraction: 0.1
+    rotorInertia: 1800
+    hubHeight: 1.3
+    diskTiltMaxDeg: 9
+    diskResponseTime: 0.12
+    hubStiffness: 14000
+    rotorPitchDamping: 7000
+    rotorRollDamping: 3200
+    flapbackDegPerMs: 0.06
+    heaveDamping: 0.7
+    translationalLiftBonus: 0.12
+    engineMaxPower: 640
+    engineSpoolRate: 1.5
+    rotorStartTime: 12
+    governorGain: 3
+    drivetrainEfficiency: 0.97
+    inducedPowerFactor: 1.15
+    profilePowerKw: 140
+    fuelCapacityKg: 260
+    fuelBurnKgPerKwh: 0.32
+    dragAreaFwd: 1.05
     dragAreaSide: 5
     dragAreaVert: 8
-    rotorProfileDragCoef: 0.011
-    bladeFlappingDragGain: 0.0038
-    rotorBladeDragCoef: 0.00015
-    tailBoomLength: 3.6
-    tailRotorEfficiency: 0.6
-    yawDamping: 0.85
-    pitchRollStiffness: 0.06
-    attitudeRateDamping: 0.12
-    yawSasTrim: 0.9
-    yawSasRateGain: 0.6
+    tailArm: 6.3
+    tailRotorMaxThrust: 5200
+    finArea: 1.2
+    stabilizerArea: 1
+    stabilizerArm: 5
+    tailLiftSlope: 3
+    sasMaxPitchDeg: 15
+    sasMaxBankDeg: 30
+    sasAttitudeGain: 4
+    sasRateGain: 1.2
+    sasIntegralGain: 1.5
+    rateCommandMax: 0.9
+    sasYawRateMax: 1
+    sasYawGain: 1.6
+    sasYawIntegralGain: 2
+    hoverAssist: 1
+    hoverAssistDegPerMs: 2
+    hoverAssistMaxDeg: 10
     airDensitySeaLevel: 1.225
     atmosphereScaleHeight: 8500
     groundEffectRange: 2
     groundEffectBonus: 0.2
     gravity: 9.81
-    gearHeight: 0.95
-    gearStiffness: 90000
-    gearDamping: 9000
-    skidFrictionMu: 0.55
+    gearHeight: 1.2
+    gearStiffness: 30000
+    gearDamping: 6000
+    gearLateralStiffness: 80000
+    gearLateralDamping: 6000
+    skidFrictionMu: 0.6
     gearPoints:
-    - {x: 1.35, y: -0.95, z: -1.15}
-    - {x: -1.35, y: -0.95, z: -1.15}
-    - {x: 1.35, y: -0.95, z: 1.35}
-    - {x: -1.35, y: -0.95, z: 1.35}
-    stallWarningRPM: 0.9
+    - {x: 1.05, y: -1.3, z: -1.1}
+    - {x: -1.05, y: -1.3, z: -1.1}
+    - {x: 1.05, y: -1.3, z: 1.5}
+    - {x: -1.05, y: -1.3, z: 1.5}
+    strikePoints:
+    - {x: 0, y: -0.3, z: 2.3}
+    - {x: 0, y: 0.3, z: -6.4}
+    - {x: 0, y: 1, z: -6.4}
+    - {x: 0, y: 1.5, z: 0}
     maxIAS: 75
-    crashImpactSpeed: 8
+    crashImpactSpeed: 6
     landingMaxSinkSpeed: 2.4
-    autorotationRPMMin: 0.55
-  body: {fileID: 0}
+    rolloverAngleDeg: 55
+    lowRpmWarning: 0.9
   craftRoot: {fileID: 0}
   mainRotor: {fileID: 0}
   tailRotor: {fileID: 0}
-  airspeed: {x: 0, y: 0, z: 0}
-  ias: 0
-  rotorRPM: 0
-  collective: 0
-  power: 0
-  enginePowerKw: 0
-  torqueNm: 0
-  gForce: 0
-  altitudeAGL: -1
-  windAtCraft: {x: 0, y: 0, z: 0}
-  turbulence: 0
-  bladeBeta: 0
-  bladeGamma: 0
-  bladeD: 0
-  rotorRhoAir: 0
-  vrsIntensity: 0
-  inAutorotation: 0
-  stallWarning: 0
-  engineOn: 1
-  fuelKg: 260
 --- !u!54 &13513385
 Rigidbody:
   m_ObjectHideFlags: 0
@@ -348,9 +289,9 @@ Rigidbody:
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 13513380}
   serializedVersion: 5
-  m_Mass: 1
+  m_Mass: 1250
   m_LinearDamping: 0
-  m_AngularDamping: 0.05
+  m_AngularDamping: 0
   m_CenterOfMass: {x: 0, y: 0, z: 0}
   m_InertiaTensor: {x: 1, y: 1, z: 1}
   m_InertiaRotation: {x: 0, y: 0, z: 0, w: 1}
@@ -362,8 +303,8 @@ Rigidbody:
     m_Bits: 0
   m_ImplicitCom: 1
   m_ImplicitTensor: 1
-  m_UseGravity: 1
-  m_IsKinematic: 0
+  m_UseGravity: 0
+  m_IsKinematic: 1
   m_Interpolate: 0
   m_Constraints: 0
   m_CollisionDetection: 0
@@ -703,6 +644,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 77d777db327f558e0a4eb13bce9fa10f, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.HUD
+  showHelp: 1
 --- !u!114 &623080308
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -715,12 +657,12 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d5eb086f143ab21b0a96f7dda3e3d8af, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.MissionManager
-  startPadY: 0.5
+  padRadius: 14
   padColorStart: {r: 0.1, g: 0.8, b: 0.2, a: 1}
   padColorDest: {r: 1, g: 0.85, b: 0.1, a: 1}
-  arrivalRadius: 45
-  maxLandingSink: 3.5
-  bestTimeSec: 3.4028235e+38
+  beaconHeight: 250
+  arrivalRadius: 30
+  settleTime: 1.5
 --- !u!114 &623080309
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -840,7 +782,7 @@ Camera:
     width: 1
     height: 1
   near clip plane: 0.3
-  far clip plane: 1000
+  far clip plane: 12000
   field of view: 60
   orthographic: 0
   orthographic size: 5
@@ -1026,12 +968,13 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.ChaseCamera
   target: {fileID: 0}
-  distance: 16
-  height: 5.5
-  positionStiffness: 4
-  lookStiffness: 8
-  velocityLookAhead: 0.35
-  alignToCraftForward: 0.5
+  followDistance: 20
+  followHeight: 6
+  headingFollowRate: 2.5
+  positionFollowRate: 6
+  minGroundClearance: 2
+  lookHeight: 1
+  lookAheadSeconds: 0.15
 --- !u!1 &2013410473
 GameObject:
   m_ObjectHideFlags: 1
