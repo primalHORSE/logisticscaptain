@@ -11,7 +11,7 @@ namespace LogisticCaptain.Graphics
     public static class ProceduralTextures
     {
         /// <summary>Tiling painted-metal skin: panel tint variation, panel-line seams and rivets.</summary>
-        public static Texture2D PaintSkin(Color baseColor, int size = 512, int panels = 4, int seed = 7)
+        public static Texture2D PaintSkin(Color baseColor, int size = 1024, int panels = 4, int seed = 7)
         {
             var rng = new System.Random(seed);
             float[] panelTint = new float[panels * panels];
@@ -58,7 +58,7 @@ namespace LogisticCaptain.Graphics
         }
 
         /// <summary>Normal map matching <see cref="PaintSkin"/>: engraved seams, rivet bumps, brushed micro-noise.</summary>
-        public static Texture2D SkinNormal(int size = 512, int panels = 4, int seed = 7)
+        public static Texture2D SkinNormal(int size = 1024, int panels = 4, int seed = 7)
         {
             var rng = new System.Random(seed * 31 + 5);
             float[] panelBump = new float[panels * panels];
@@ -116,7 +116,7 @@ namespace LogisticCaptain.Graphics
         /// </summary>
         public static Texture2D BladeSkin(Color baseColor, bool hasWarningBand = true)
         {
-            const int w = 256, h = 16;
+            const int w = 512, h = 16;
             var tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
             tex.wrapMode = TextureWrapMode.Clamp;
             tex.filterMode = FilterMode.Bilinear;
@@ -141,7 +141,7 @@ namespace LogisticCaptain.Graphics
         /// TerrainLayer pair so splats get relief under the sun.
         /// </summary>
         public static void MakeTerrainLayerTextures(out Texture2D diffuse, out Texture2D normal,
-            Color a, Color b, int seed, int size = 256)
+            Color a, Color b, int seed, int size = 512)
         {
             diffuse = NoiseColor(a, b, seed, size, out float[,] height);
             normal = NormalFromHeight(height, size, strength: size * 0.02f);

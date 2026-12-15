@@ -34,21 +34,43 @@ namespace LogisticCaptain.Graphics
 
         private void Awake()
         {
-            var profile = new VolumeProfile();
+            var profile = ScriptableObject.CreateInstance<VolumeProfile>();
             profile.name = "World Graphics Profile";
+            profile.hideFlags = HideFlags.DontSave;
 
             var tonemapping = profile.Add<Tonemapping>(true);
-            tonemapping.mode.value = TonemappingMode.Neutral;
+            tonemapping.mode.value = TonemappingMode.ACES;
 
             var colour = profile.Add<ColorAdjustments>(true);
-            colour.contrast.value = 8f;
-            colour.saturation.value = 6f;
+            colour.postExposure.value = 0.35f;
+            colour.contrast.value = 12f;
+            colour.saturation.value = 8f;
+            colour.hueShift.value = 0f;
+
+            var curves = profile.Add<ColorCurves>(true);
+            var grade = new AnimationCurve(
+                new Keyframe(0f, 0f, 0f, 0f),
+                new Keyframe(0.25f, 0.18f, 0.9f, 0.9f),   // gentle S-curve for punch
+                new Keyframe(0.75f, 0.85f, 0.9f, 0.9f),
+                new Keyframe(1f, 1f, 0f, 0f));
+            curves.master.value = new TextureCurve(grade, 0f, false, new Vector2(0f, 1f));
 
             var bloom = profile.Add<Bloom>(true);
-            bloom.threshold.value = 1.0f;   // only genuinely bright things glow
+            bloom.threshold.value = 1.0f;
             bloom.intensity.value = 0.35f;
             bloom.scatter.value = 0.65f;
             bloom.anamorphic.value = true;
+            bloom.highQualityFiltering = true;
+
+            var ao = profile.Add<ScreenSpaceAmbientOcclusion>(true);
+            ao.intensity.value = 1.0f;
+            ao.radius.value = 2.0f;
+            ao.spatialBilateralAggressiveness.value = 0.7f;
+            ao.temporalAccumulation.value = true;
+            ao.ghostingReduction.value = 0.35f;
+            ao.blurSharpness.value = 0.4f;
+            ao.directLightingStrength.value = 0.25f;
+            ao.specularOcclusion.value = 0.6f;
 
             var vignette = profile.Add<Vignette>(true);
             vignette.intensity.value = 0.2f;

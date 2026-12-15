@@ -176,7 +176,7 @@ namespace LogisticCaptain
             var snow = MakeTerrainLayer("ProcSnow", new Color(0.82f, 0.84f, 0.88f), new Color(0.92f, 0.93f, 0.96f), 3);
             data.terrainLayers = new[] { grass, rock, snow };
 
-            const int texRes = 512;
+            const int texRes = 1024;
             data.alphamapResolution = texRes;
             int res = metres.GetLength(0);
             float[,,] alpha = new float[texRes, texRes, 3]; // [z, x, layer]
@@ -213,7 +213,7 @@ namespace LogisticCaptain
         {
             var layer = new TerrainLayer();
             LogisticCaptain.Graphics.ProceduralTextures.MakeTerrainLayerTextures(
-                out Texture2D diffuse, out Texture2D normal, baseC, detailC, seed, 256);
+                out Texture2D diffuse, out Texture2D normal, baseC, detailC, seed, 1024);
             layer.diffuseTexture = diffuse;
             layer.normalMapTexture = normal;
             layer.tileSize = new Vector2(20f, 20f);

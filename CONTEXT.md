@@ -31,18 +31,23 @@ Gamepad: left stick cyclic, right stick X pedals, triggers collective, Y SAS mod
   `TerrainGenerator.buildOnAwake` is off in the scene; the mission builds the terrain.
 - `HUD`, `ChaseCamera`, `HelicopterVisual`, `WindSampler`, `FlightControls`, `MaterialUtil`.
 - `Graphics/`: procedural art made in code, no imported assets. `ProceduralTextures` (panel
-  skin + sobel normal for the paint, span-wise blade skin with warning band, 4-octave tiling
-  noise for terrain layers), `HeliMeshes` (lathed fuselage/canopy, tapered boom, fin, airfoil
-  blade), `HeliMaterials` (HDRP paint / glass / emissive, degrades to URP or built-in),
-  `WorldGraphics` (runtime Global Volume: neutral tonemap, colour grade, bloom, vignette).
+  skin + sobel normal for the paint at up to 2048 px, span-wise blade skin with warning band,
+  4-octave tiling noise for terrain layers), `HeliMeshes` (lathed fuselage/canopy at 48
+  segments, tapered boom, fin, 8-point airfoil blade with 18 span sections), `HeliMaterials`
+  (HDRP paint / glass / emissive, degrades to URP or built-in), `WorldGraphics` (runtime
+  Global Volume: ACES tonemap, post-exposure + S-curve colour grade, high-quality bloom,
+  screen-space ambient occlusion, vignette).
 
 Body axes: nose +Z, right +X, up +Y. Transform origin is the centre of gravity.
 
 ## Status
 Compiles clean and flies: the flight-model rewrite was verified in play mode (stable hover) and
-committed (470bdd7). The graphics pass above is in and verified in play mode — painted panel
-skin, canopy glazing, blade warning bands, textured terrain splats with normal maps, post stack
-with bloom on the nav lights, zero console errors.
+committed (470bdd7). Two graphics passes are in and verified in play mode with zero console
+errors/warnings: painted panel skin, canopy glazing, blade warning bands, textured terrain splats
+with normal maps, post stack with bloom on the nav lights — plus a quality pass raising the HDRP
+pipeline asset (SSR + transparent SSR, 4X MSAA, volumetric clouds/volumetrics on), adding SSAO and
+ACES + colour-curve grading, and bumping texture/mesh/splat resolutions (skin 2048 px, terrain
+splats 1024, fuselage lathes 48 segments, blade 8-pt airfoil × 18 sections).
 
 ## Next
 - Tune feel in play (SAS gains, tail authority, gear damping) via the FlightState config.

@@ -64,8 +64,8 @@ namespace LogisticCaptain
             if (state == null) state = FindFirstObjectByType<FlightState>();
             if (state == null && !isGhost) state = gameObject.AddComponent<FlightState>();
 
-            bodyMat = HeliMaterials.CreatePaint(bodyColor, ProceduralTextures.PaintSkin(bodyColor), ProceduralTextures.SkinNormal());
-            trimMat = HeliMaterials.CreatePaint(trimColor, null, ProceduralTextures.SkinNormal(256, 2, 3));
+            bodyMat = HeliMaterials.CreatePaint(bodyColor, ProceduralTextures.PaintSkin(bodyColor, 2048), ProceduralTextures.SkinNormal(2048));
+            trimMat = HeliMaterials.CreatePaint(trimColor, null, ProceduralTextures.SkinNormal(1024, 8, 3));
             glassMat = HeliMaterials.CreateGlass(glassColor);
             bladeMat = HeliMaterials.CreateBlades(ProceduralTextures.BladeSkin(new Color(0.1f, 0.1f, 0.11f)));
             strobeMat = HeliMaterials.CreateEmissive(new Color(12f, 12f, 12f));
@@ -103,7 +103,7 @@ namespace LogisticCaptain
             // Tapered tail boom, fin and stabilizer with endplate fences
             float boomStart = -1.2f;
             float boomLen = tail - 1.2f;
-            AddMesh("Boom", HeliMeshes.TaperedTube(0.4f, 0.15f, boomLen, 12), new Vector3(0f, 0.28f, boomStart - boomLen), Quaternion.identity, Vector3.one, bodyMat);
+            AddMesh("Boom", HeliMeshes.TaperedTube(0.4f, 0.15f, boomLen, 24), new Vector3(0f, 0.28f, boomStart - boomLen), Quaternion.identity, Vector3.one, bodyMat);
             AddMesh("Fin", HeliMeshes.Fin(), new Vector3(0f, 0.3f, -tail - 0.05f), Quaternion.Euler(-12f, 0f, 0f), Vector3.one, bodyMat);
             Part(PrimitiveType.Cube, "Stabilizer", new Vector3(0f, 0.28f, -cfg.stabilizerArm), Vector3.zero, new Vector3(2.2f, 0.05f, 0.5f), bodyMat);
             for (int side = -1; side <= 1; side += 2)

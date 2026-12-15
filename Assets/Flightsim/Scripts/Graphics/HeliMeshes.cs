@@ -72,7 +72,7 @@ namespace LogisticCaptain.Graphics
             };
             var centres = new Vector3[profile.Length];
             for (int i = 0; i < profile.Length; i++) centres[i] = Vector3.zero;
-            return Lathe(profile, centres, 24);
+            return Lathe(profile, centres, 48);
         }
 
         /// <summary>Bubble canopy shell over the nose; slightly larger than the fuselage skin.</summary>
@@ -90,7 +90,7 @@ namespace LogisticCaptain.Graphics
             };
             var centres = new Vector3[profile.Length];
             for (int i = 0; i < profile.Length; i++) centres[i] = Vector3.zero;
-            return Lathe(profile, centres, 24);
+            return Lathe(profile, centres, 48);
         }
 
         /// <summary>Tube tapering along +Z from radius r0 (root) to r1 (tip), open at both ends.</summary>
@@ -183,8 +183,8 @@ namespace LogisticCaptain.Graphics
         /// </summary>
         public static Mesh Blade(float chord)
         {
-            const int sections = 10;
-            const int ringPts = 6;
+            const int sections = 18;
+            const int ringPts = 8;
             var verts = new List<Vector3>();
             var uvs = new List<Vector2>();
             var tris = new List<int>();
@@ -192,12 +192,14 @@ namespace LogisticCaptain.Graphics
             // Closed airfoil cross-section in (chordwise, thickness), wound CCW.
             var section = new Vector2[]
             {
-                new Vector2(0.5f, 0.012f),  // trailing edge
-                new Vector2(0.15f, 0.055f), // upper surface, max thickness forward
-                new Vector2(-0.35f, 0.035f),
-                new Vector2(-0.5f, 0.008f), // leading edge
-                new Vector2(-0.15f, -0.04f),// lower surface
-                new Vector2(0.25f, -0.04f),
+                new Vector2(0.5f, 0.0f),    // trailing edge
+                new Vector2(0.3f, 0.048f),  // upper surface, forward
+                new Vector2(0.0f, 0.06f),   // max thickness
+                new Vector2(-0.35f, 0.04f),
+                new Vector2(-0.5f, 0.0f),   // leading edge
+                new Vector2(-0.3f, -0.045f),// lower surface
+                new Vector2(0.0f, -0.05f),
+                new Vector2(0.3f, -0.035f),
             };
 
             for (int s = 0; s <= sections; s++)
