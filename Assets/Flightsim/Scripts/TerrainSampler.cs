@@ -40,8 +40,20 @@ namespace LogisticCaptain
         /// <summary>World-space ground height under a world (x, z) position.</summary>
         public float SampleHeight(Vector2 xz) => SampleHeight(xz.x, xz.y);
 
-        /// <summary>World-space ground height under (x, z). Clamps outside the map.</summary>
-        public float SampleHeight(float x, float z)
+        /// <summary>Elevation of the lake surface. Lakes are the only ground below it.</summary>
+        public float WaterLevel { get; set; } = float.MinValue;
+
+        /// <summary>True where the ground at (x, z) lies under a lake.</summary>
+        public bool IsWater(float x, float z) => WaterLevel > float.MinValue && SampleBed(x, z) < WaterLevel;
+
+        /// <summary>
+        /// World-space height of the surface under (x, z): ground, or the water over it, so
+        /// altitude, ground effect and the camera all treat a lake as a floor. Clamps outside the map.
+        /// </summary>
+        public float SampleHeight(float x, float z) => Mathf.Max(SampleBed(x, z), WaterLevel);
+
+        /// <summary>World-space height of the ground itself, lake beds included.</summary>
+        public float SampleBed(float x, float z)
         {
             if (heights == null) return 0f;
 

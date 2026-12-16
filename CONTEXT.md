@@ -25,7 +25,13 @@ hat collective, trigger (button 3) SAS mode cycle, side button (button 4) engine
   (it resets the instance in place, so cached references keep working).
 - `FlightState`: live data written by the flight model, read by HUD / camera / mission.
 - `TerrainGenerator` + `TerrainSampler`: one metre heightfield [z, x] feeds the rendered
-  Terrain and the analytic ground sampler. No terrain collider.
+  Terrain and the analytic ground sampler. No terrain collider. `SampleHeight` returns the water
+  surface over a lake; `SampleBed` returns the ground under it.
+- `Landscape/`: the Red Feather Lakes country. `LandscapeShape` (the landform as a thread-safe
+  function of position: hills, granite domes, lakes, far range, forest cover), `HeightfieldErosion`
+  (rain + talus), `Backdrop` (terrain edge to an 11.5 km horizon), `LakeSurface`, `LandscapeMaterials`,
+  `FoliageMeshes` / `RockMeshes` (procedural models with LODs), `InstancedField` (trees and rocks:
+  grid, LOD, frustum culling, 500 per batch), `GroundCover` (grass around the camera).
 - `Level/`: `LevelDefinition` (JSON data, content hash), `BuiltInLevels`, `LevelStorage`
   (persistentDataPath/Levels), `LevelBuilder` (pads, gates, obstacle visuals), `GateMarker`,
   `ObstacleWorld` (analytic obstacle collision queried by the flight model), `Ghost.cs`
@@ -34,7 +40,7 @@ hat collective, trigger (button 3) SAS mode cycle, side button (button 4) engine
   runs the clock, gates, finish detection, medals, personal bests, ghost splits.
   `TerrainGenerator.buildOnAwake` is off in the scene; the mission builds the terrain.
 - `HUD`, `ChaseCamera`, `HelicopterVisual`, `WindSampler`, `FlightControls`, `MaterialUtil`.
-- `Graphics/`: procedural art made in code, no imported assets. `ProceduralTextures` (panel
+- `Graphics/`: procedural airframe art made in code. `ProceduralTextures` (panel
   skin + sobel normal for the paint at up to 2048 px, span-wise blade skin with warning band,
   4-octave tiling noise for terrain layers), `HeliMeshes` (lathed fuselage/canopy at 48
   segments, tapered boom, fin, 8-point airfoil blade with 18 span sections), `HeliMaterials`
@@ -53,30 +59,39 @@ pipeline asset (SSR + transparent SSR, 4X MSAA, volumetric clouds/volumetrics on
 ACES + colour-curve grading, and bumping texture/mesh/splat resolutions (skin 2048 px, terrain
 splats 1024, fuselage lathes 48 segments, blade 8-pt airfoil × 18 sections).
 
-Map overhaul (uncommitted, compiles clean; runtime play-mode check pending):
-- Fixed three crash bugs that left "empty airspace": `TerrainGenerator.ThermalErode` copied a
-  `float[,]` as a flat `Array.Copy` (RankException, aborted terrain build — fixed with an
-  explicit row copy; the scratch buffer is `(res + 2) * res` for the +1 row over-read),
-  `HelicopterFlightModel` stepped empty gear arrays before the first `Restart` (fixed with
-  `EnsureGearArrays()` from Awake/Restart/FixedUpdate), and `ScatterForest.OnWillRenderObject`
-  added renderers after culling under HDRP (moved to `RenderPipelineManager.beginCameraRendering`).
-- Art direction is "nothing artificial": orange pylon obstacles are gone (the `pylon` obstacle
-  type stays in the format as legacy collision-only so old level files load), box obstacles draw
-  as weathered stone rocks, and pads are painted helipads — asphalt disc, yellow rim ring, white
-  "H", tinted touchdown dots (green start / yellow finish) — see `LevelBuilder.CreatePad`.
-- Level reshaping: "First Flight" is now a short climb course — pads 150 m apart at 55 m
-  (valley floor 35 m), a designer ridge crossing between the clearings forces the climb over
-  the forest, medals 40/60/90 s, no gates. Level 2 renamed `02-pylon-slalom` → `02-gate-slalom`
-  ("Gate Slalom"), pylons removed. Stale stored JSONs for levels 1–3 were deleted so the new
-  built-ins regenerate on next launch.
+### Red Feather Lakes landscape (Dec 2026) - NOT YET RUN IN UNITY
+Built without access to a Unity editor. The scripts were type-checked as C# 9 against hand-written
+Unity stubs, HDRP names were checked against the 6000.3 source, and the generator was run outside
+Unity with the results rendered in Blender (`Screenshots/preview/`). Those images show the real
+terrain, meshes, textures and placement, but not HDRP lighting, clouds or frame rate.
+
+- Why the old maps were flat and empty: `ThermalErode` compared cells with a scratch buffer that held
+  only one row, collapsing the map to the valley floor; the forest drew every pine in one
+  `DrawMeshInstanced` call (limit 1023), so the batch disabled itself; `RaiseMountains` never ran.
+  All three are replaced.
+- Art direction: early October around Dowdy Lake. Gold parks with sage, ponderosa / spruce / lodgepole
+  by slope and aspect, aspen on damp ground, dead standing pines, jointed pink-tan granite, dark
+  lakes, the Mummy Range on the horizon. Still nothing artificial except pads and gates.
+- All four built-in levels were rebuilt around it. Their hashes changed, so old personal bests and
+  ghosts no longer apply, and stored level JSONs are refreshed on launch.
+- Gameplay: lakes crash you ("DITCHED"); boulders over about 2.6 m tall are solid on every level;
+  trunks are solid only with `solidTrees`. Obstacles sit in a hash grid, so counts are cheap.
+- Textures are painted by `Tools/landscape_textures.py` into `Resources/Landscape`;
+  `Editor/LandscapeTextureImporter` sets import options from the file suffix.
+- `HDRP High Fidelity.asset`: SSR and volumetric clouds are now on (they were off there). Fog, clouds
+  and shadow distance are set in `WorldGraphics.AddAtmosphere`.
+- Cost estimate from the preview harness: 3-5 M triangles, 700-1,700 draws and 60-105k instances in
+  view; about 8-11 s to build a level on two cores. If it is slow, lower `treeBudget` on
+  ScatterForest first, then `reach` / `density` on GroundCover, then turn clouds off.
 
 ## Next
-- Play-mode verification of the map overhaul (terrain build, pads, forest scatter, First Flight climb).
+- First play-mode check of the landscape: console clean, ground textures and normals, tree cut-outs,
+  water reflections, cloud look, exposure, frame rate, level load time.
+- Fly all four levels: the First Flight ridge, the span and gap in Under the Bridge.
+- Player builds: landscape materials are created at runtime, so their HDRP shader variants may be
+  stripped. Test a build early; the fix is to ship them as material assets.
 - Tune feel in play (SAS gains, tail authority, gear damping) via the FlightState config.
 - Medal times in `BuiltInLevels` are placeholders: fly each level and set real ones.
-- Known latent bug (intentionally untouched): `TerrainGenerator.RaiseMountains` tests
-  `edge > half`, which can never be true because the grid spans exactly −half..+half, so the
-  surround ring is a no-op; interior ridges from masks carry the scenery instead.
 - Ghost is opaque unlit cyan; gate crossing tests the CG only; obstacles need >= 3 m thickness.
 - In-game level editor, online ghost sharing, audio (rotor, engine), pad lights.
 - Clean up: `Assets/_Recovery/` (editor crash recovery scenes) and `Packages/manifest.json.bak-ai-conflict`.

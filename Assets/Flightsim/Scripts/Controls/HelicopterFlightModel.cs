@@ -618,6 +618,8 @@ namespace LogisticCaptain
             for (int i = 0; i < cfg.strikePoints.Length; i++)
                 if (ObstacleWorld.Overlaps(pos + rot * cfg.strikePoints[i])) { Crash("OBSTACLE", 1f); return; }
             for (int i = 0; i < cfg.gearPoints.Length; i++)
+                if (ObstacleWorld.InWater(pos + rot * cfg.gearPoints[i])) { Crash("DITCHED", 0.6f); return; }
+            for (int i = 0; i < cfg.gearPoints.Length; i++)
                 if (ObstacleWorld.Overlaps(pos + rot * cfg.gearPoints[i])) { Crash("OBSTACLE", 1f); return; }
 
             const int ringPoints = 16;

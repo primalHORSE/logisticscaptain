@@ -34,13 +34,28 @@ namespace LogisticCaptain
         public float plateHeight = 30f;         // elevation of the start and finish pads
         public float plateRadius = 40f;         // fully flat radius around each pad
         public float plateBlendRadius = 110f;   // hills blend back in over this distance
-        public float surroundWidth = 1500f;     // how far the mountain ring extends past the map edge
+        public float surroundWidth = 900f;      // how far the terrain runs past the map edge
         public float surroundHeight = 350f;     // mountain tops above the pads, in metres
         public float surroundBlend = 250f;      // how far the slopes start rising from the map edge
         public float valleyFloor = 35f;         // valley is levelled to this elevation; peaks rise above it (0 = natural noise floor)
         public float treeLine = 170f;           // above this elevation the forest thins out to nothing
         public bool solidTrees;                 // scattered trees have solid trunks: crash into the forest
         public List<TerrainMaskDef> masks = new List<TerrainMaskDef>(); // designer ridges, passes and valleys
+        public float granite = 1f;              // granite outcrops: 0 = none, 1 = typical, 2 = crag country
+        public float rangeBearing = 200f;       // compass bearing of the high range on the horizon
+        public List<LakeDef> lakes = new List<LakeDef>();
+    }
+
+    /// <summary>A lake lying in the valley floor. Touching the water ends the run.</summary>
+    [Serializable]
+    public class LakeDef
+    {
+        public float x;
+        public float z;
+        public float radius = 120f;        // mean radius in metres; the shoreline wanders around it
+        public float stretch = 1f;         // > 1 lengthens the lake along yawDeg
+        public float yawDeg;
+        public float depth = 6f;
     }
 
     /// <summary>
@@ -133,6 +148,23 @@ namespace LogisticCaptain
 
         [NonSerialized] public string sourcePath;
 
+        /// <summary>
+        /// Start, gates and finish when the course is flown low, so scenery can keep off the
+        /// line. Empty for levels without gates and for high courses.
+        /// </summary>
+        public List<Vector2> LowRoute()
+        {
+            var line = new List<Vector2>();
+            if (gates == null || gates.Count == 0) return line;
+            float lowest = float.MaxValue;
+            foreach (GateDef g in gates) lowest = Mathf.Min(lowest, g.altitude - g.radius);
+            if (lowest > 40f) return line;
+            line.Add(start.ToVector2());
+            foreach (GateDef g in gates) line.Add(new Vector2(g.x, g.z));
+            line.Add(finish.ToVector2());
+            return line;
+        }
+
         public Medal MedalFor(float time)
         {
             if (authorTime > 0f && time <= authorTime) return Medal.Author;
@@ -171,6 +203,9 @@ namespace LogisticCaptain
                 string t = (o.type ?? "").ToLowerInvariant();
                 if (t != "pylon" && t != "box") { problem = "unknown obstacle type '" + o.type + "'"; return false; }
             }
+            if (terrain.lakes == null) terrain.lakes = new List<LakeDef>();
+            foreach (LakeDef l in terrain.lakes)
+                if (l == null || l.radius < 10f || l.radius > 2000f) { problem = "lake radius must be 10..2000"; return false; }
             if (terrain.masks != null)
             {
                 foreach (TerrainMaskDef m in terrain.masks)

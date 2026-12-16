@@ -1,3 +1,4 @@
+using LogisticCaptain.Landscape;
 using UnityEngine;
 
 namespace LogisticCaptain
@@ -5,8 +6,6 @@ namespace LogisticCaptain
     /// <summary>Creates the visible parts of a level (pads, gates, obstacles) and registers obstacle collision.</summary>
     public static class LevelBuilder
     {
-        private static readonly Color ObstacleColor = new Color(0.44f, 0.40f, 0.36f);
-
         // Helipad paint: white markings, safety-yellow rim, dark asphalt.
         private static readonly Color PadAsphalt = new Color(0.16f, 0.16f, 0.17f);
         private static readonly Color PadWhite = new Color(0.92f, 0.92f, 0.90f);
@@ -100,6 +99,10 @@ namespace LogisticCaptain
         public static void BuildObstacles(LevelDefinition level, Transform parent)
         {
             ObstacleWorld.Clear();
+            TerrainGenerator generator = TerrainGenerator.Instance;
+            if (generator != null && generator.Shape != null && generator.Shape.Lakes.Count > 0)
+                ObstacleWorld.EnableWater();
+            Material granite = null; // shared by every rock in the level
             for (int i = 0; i < level.obstacles.Count; i++)
             {
                 ObstacleDef o = level.obstacles[i];
@@ -107,7 +110,7 @@ namespace LogisticCaptain
                 float y0 = groundY + o.baseHeight;
                 float y1 = y0 + o.height;
                 // Ground-standing shapes extend below the surface so slopes leave no gap.
-                float visualBottom = o.baseHeight <= 0f ? y0 - 3f : y0;
+                float visualBottom = o.baseHeight <= 0f ? LowestUnder(o, y0) - 3f : y0;
                 float collisionBottom = o.baseHeight <= 0f ? y0 - 50f : y0;
                 float visualHeight = y1 - visualBottom;
                 float visualCentreY = visualBottom + visualHeight * 0.5f;
@@ -120,19 +123,32 @@ namespace LogisticCaptain
                     case "box":
                     {
                         ObstacleWorld.AddBox(o.x, o.z, o.width, o.depth, o.yawDeg, collisionBottom, y1);
-                        // A rock outcrop: a cube in weathered stone grey, sunk into
-                        // the slope so it reads as natural terrain.
-                        float taper = 0.86f;
-                        GameObject go = GameObject.CreatePrimitive(PrimitiveType.Cube);
-                        go.name = "Rock_" + i;
+                        // A granite wall or lintel, fractured but never larger than its collision box.
+                        bool standing = o.baseHeight <= 0f;
+                        var go = new GameObject("Rock_" + i);
                         go.transform.SetParent(parent, false);
                         go.transform.SetPositionAndRotation(new Vector3(o.x, visualCentreY, o.z), Quaternion.Euler(0f, o.yawDeg, 0f));
-                        go.transform.localScale = new Vector3(o.width * taper, visualHeight, o.depth * taper);
-                        Style(go, ObstacleColor, false);
+                        go.AddComponent<MeshFilter>().sharedMesh = RockMeshes.Wall(o.width, visualHeight, o.depth, 300 + i * 7, standing);
+                        var renderer = go.AddComponent<MeshRenderer>();
+                        if (granite == null) granite = LandscapeMaterials.Rock(Color.white);
+                        if (granite != null) renderer.sharedMaterial = granite;
                         break;
                     }
                 }
             }
+        }
+
+        /// <summary>Lowest ground under an obstacle's footprint, so a wall on a slope has no floating corner.</summary>
+        private static float LowestUnder(ObstacleDef o, float lowest)
+        {
+            float yaw = o.yawDeg * Mathf.Deg2Rad, c = Mathf.Cos(yaw), s = Mathf.Sin(yaw);
+            for (int i = -2; i <= 2; i++)
+                for (int j = -2; j <= 2; j++)
+                {
+                    float lx = o.width * 0.25f * i, lz = o.depth * 0.25f * j;
+                    lowest = Mathf.Min(lowest, GroundAt(o.x + lx * c + lz * s, o.z - lx * s + lz * c));
+                }
+            return lowest;
         }
 
         /// <summary>Scatters forest and boulders across the built terrain, as level scenery.</summary>
@@ -140,7 +156,7 @@ namespace LogisticCaptain
         {
             TerrainSampler sampler = TerrainSampler.Instance;
             TerrainGenerator generator = TerrainGenerator.Instance;
-            if (sampler == null || generator == null) return;
+            if (sampler == null || generator == null || generator.Shape == null) return;
 
             ScatterForest forest = Object.FindFirstObjectByType<ScatterForest>();
             if (forest == null)
@@ -148,10 +164,7 @@ namespace LogisticCaptain
                 var go = new GameObject("ScatterForest");
                 forest = go.AddComponent<ScatterForest>();
             }
-            forest.Build(sampler, generator.terrainSize, level.terrain.noiseSeed,
-                level.terrain.plateHeight, level.terrain.plateBlendRadius,
-                level.start.ToVector2(), level.finish.ToVector2(),
-                level.gates, level.obstacles, level.terrain.treeLine, level.terrain.solidTrees);
+            forest.Build(level, sampler, generator);
         }
 
         private static void Style(GameObject go, Color color, bool unlit)

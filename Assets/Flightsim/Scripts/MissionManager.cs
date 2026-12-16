@@ -132,6 +132,8 @@ namespace LogisticCaptain
                 Material m = r.sharedMaterial;
                 if (m != null && !materials.Contains(m)) materials.Add(m);
             }
+            foreach (MeshFilter f in levelRoot.GetComponentsInChildren<MeshFilter>(true))
+                if (f.sharedMesh != null && f.sharedMesh.name == "Rock Wall") Destroy(f.sharedMesh);
             Destroy(levelRoot.gameObject);
             // Release only materials created at runtime, never assets referenced from the project.
             foreach (Material m in materials)
@@ -203,6 +205,10 @@ namespace LogisticCaptain
                 generator.surroundBlend = t.surroundBlend;
                 generator.valleyFloor = t.valleyFloor;
                 generator.treeLine = t.treeLine;
+                generator.granite = t.granite;
+                generator.rangeBearing = t.rangeBearing;
+                generator.lakes = t.lakes ?? new List<LakeDef>();
+                generator.keepClear = Level.LowRoute();
                 generator.originPlate = Level.start.ToVector2();
                 generator.destPlate = Level.finish.ToVector2();
                 generator.BuildTerrain();

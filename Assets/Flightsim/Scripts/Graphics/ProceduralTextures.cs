@@ -89,7 +89,7 @@ namespace LogisticCaptain.Graphics
         /// <summary>Sobel a height field into a tangent-space normal map.</summary>
         public static Texture2D NormalFromHeight(float[,] h, int size, float strength = 1f)
         {
-            var tex = new Texture2D(size, size, TextureFormat.RGBA32, true);
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, true, true); // linear: normals are data, not colour
             tex.wrapMode = TextureWrapMode.Repeat;
             tex.filterMode = FilterMode.Trilinear;
             var px = new Color[size * size];

@@ -39,8 +39,10 @@ A better time than your best saves a ghost and shows a medal if you beat a medal
     "persistence": 0.5, "ridgeBias": 0.15,
     "domainWarp": 0.3, "ridgedMultifractal": 1, "erosionIterations": 24,
   "plateHeight": 30, "plateRadius": 40, "plateBlendRadius": 110,
-  "surroundWidth": 1500, "surroundHeight": 350, "surroundBlend": 250,
+  "surroundWidth": 900, "surroundHeight": 350, "surroundBlend": 250,
   "valleyFloor": 35, "treeLine": 170, "solidTrees": false,
+  "granite": 1, "rangeBearing": 200,
+  "lakes": [ { "x": 300, "z": 350, "radius": 150, "stretch": 1.3, "yawDeg": 20, "depth": 7 } ],
   "masks": [
     { "type": "ridge", "widthMeters": 300, "strength": 0.5,
       "points": [ {"x": -1200, "z": -400}, {"x": 1200, "z": -450} ] }
@@ -66,14 +68,16 @@ A better time than your best saves a ghost and shows a medal if you beat a medal
 
 * `id`: lowercase `a-z 0-9 - _`, unique. Names the ghost folder.
 * `terrain.size`: metres, square, centred on the world origin (500 to 16000). Start and finish must be inside it. `heightResolution` is 65 to 2049. The terrain is generated from the noise settings and the seed, so the same file gives the same map everywhere. Pads are flattened to `plateHeight`.
-* Every level sits in a mountain valley: the map edges rise into a ring of peaks. `surroundWidth` is how far the ring extends past the map edge, `surroundHeight` the peak height above the pads, and `surroundBlend` how far the slopes start rising from the edge. Set `surroundHeight` to 0 for flat ground.
-* `valleyFloor` (default 35): the valley is levelled to this elevation — everything the noise generates below it becomes flat ground, while ridges and peaks keep their full height. First Flight sets it 20 m below `plateHeight` so the clearings sit on a raised shelf above the valley floor. `0` keeps the natural noise floor everywhere.
-* `treeLine` (default 170): metres above the pad elevation where the forest thins out. Below it, conifers and boulders are scattered procedurally (deterministic from the seed, GPU-instanced) up to the scree belt, which blends the grass into bare rock before the snow line. Pads, gates and obstacles are always kept clear.
+* Every level sits in Red Feather Lakes country. `surroundWidth` is how far the terrain runs past the playable edge, `surroundHeight` how high the surrounding mountains rise, and `surroundBlend` how far inside the edge the rise begins. `rangeBearing` (default 200) is the compass bearing of the snow-streaked range on the horizon. `surroundHeight` 0 gives open country.
+* `granite` (default 1, 0 to 2): how much bare rock breaks the surface. Outcrops stay off the pads and, when the gates are low, off the line between them. Boulders over about 2.6 m tall are solid.
+* `lakes[]`: `x`, `z`, `radius` (mean, 10 to 2000 m; the shoreline wanders), `stretch` (above 1 lengthens it along `yawDeg`), `depth`. The surface lies 2.2 m below `valleyFloor`. Touching the water ends the run.
+* `valleyFloor` (default 35): elevation of the open parks. Hills rise from it and only lakes lie below it.
+* `treeLine` (default 170): metres above the valley floor where the forest thins out. Pads, gates, obstacles and low gate routes are kept clear.
 * `solidTrees` (default false): when true, every scattered conifer registers a trunk collision cylinder — flying into the forest crashes the helicopter. Keep it off for gate levels where the forest frames the course; First Flight ships with it on.
-* `domainWarp` (default 0.3, 0 = off): bends the ridges by offsetting the noise sample point with a large-scale noise field, so ranges curve naturally instead of running straight.
-* `ridgedMultifractal` (default 1, 0 = off): sharpens the relief — each noise octave gates the next, gathering detail into ridgelines and leaving smooth floors between them, the classic mountain look.
-* `erosionIterations` (default 24, 0 = off): talus-weathering passes that slide material off faces steeper than about 37°, softening impossible cliffs into scree slopes. Runs once at build time; deterministic.
-* `masks[]`: designer mask — hand-placed polylines that steer the noise. `type` is `ridge` (raises relief along the line), `pass` (carves a gap through a ridge), or `valley` (cuts a low corridor). `widthMeters` is the full width of the affected band (minimum 10), `strength` a fraction of `maxHillHeight` added or removed (0 to 2), and `points` at least two world X/Z vertices whose segments fade smoothly at the ends. First Flight uses a shoulder ridge across the flight line between the pads (the climb), two flanking ranges, and a pass through the north ridge as an optional shortcut.
+* `domainWarp` (default 0.3, 0 = off): bends the hills with large-scale noise so they lean and branch.
+* `ridgeBias` x `ridgedMultifractal`: how sharp the crests and how deep the draws are. Low values give rounded hills.
+* `erosionIterations` (default 24, 0 = off): weathering. Rain cuts draws into the slopes and loose soil creeps to about 38 degrees; granite resists both. Deterministic.
+* `masks[]`: designer mask — hand-placed polylines that steer the noise. `type` is `ridge` (raises relief along the line), `pass` (carves a gap through a ridge), or `valley` (cuts a low corridor). `widthMeters` is the full width of the affected band (minimum 10), `strength` a fraction of `maxHillHeight` added or removed (0 to 2), and `points` at least two world X/Z vertices. First Flight uses a ridge between the pads (the climb) and a long range to the south.
 * Pads are painted, not modelled: an asphalt disc with a safety-yellow rim ring, a white "H" and eight touchdown dots. The dots carry the level's pad tint — green on the start pad, yellow on the finish pad — so the two are easy to tell apart from the air. `plateRadius` is the painted radius in metres; the terrain flattening blends out to `plateBlendRadius`.
 * Coordinates are `x` east, `z` north. `yawDeg` 0 faces +Z, 90 faces +X.
 * `gates[].altitude` is metres **above the terrain** at the gate. A gate faces `yawDeg`; fly through the ring.
