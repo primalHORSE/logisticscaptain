@@ -20,7 +20,7 @@ namespace LogisticCaptain
         public float padRadius = 14f;
         public Color padColorStart = new Color(0.1f, 0.8f, 0.2f, 1f);
         public Color padColorDest = new Color(1f, 0.85f, 0.1f, 1f);
-        [Tooltip("Height of the beacon column that marks the destination from a distance.")]
+        [Tooltip("Legacy: height of the old destination beacon column. No beacon is spawned any more.")]
         public float beaconHeight = 250f;
 
         [Header("Arrival")]
@@ -104,6 +104,7 @@ namespace LogisticCaptain
 
             levels.Clear();
             levels.AddRange(LevelStorage.LoadAll());
+            LevelStorage.RefreshChangedBuiltIns(levels);
             string last = PlayerPrefs.GetString(LastLevelKey, "");
             int start = Mathf.Max(0, levels.FindIndex(l => l.id == last));
             LoadLevel(start);
@@ -117,8 +118,31 @@ namespace LogisticCaptain
                 state.OnLanded -= HandleLanded;
             }
             ObstacleWorld.Clear();
+            if (levelRoot != null) DestroyLevelRoot();
             if (Instance == this) Instance = null;
         }
+
+        /// <summary>Destroys the current level. GameObject destruction does not
+        /// collect the runtime-created materials, so they are released explicitly.</summary>
+        private void DestroyLevelRoot()
+        {
+            var materials = new List<Material>();
+            foreach (Renderer r in levelRoot.GetComponentsInChildren<Renderer>(true))
+            {
+                Material m = r.sharedMaterial;
+                if (m != null && !materials.Contains(m)) materials.Add(m);
+            }
+            Destroy(levelRoot.gameObject);
+            // Release only materials created at runtime, never assets referenced from the project.
+            foreach (Material m in materials)
+                if (!MaterialIsAsset(m)) Destroy(m);
+        }
+
+#if UNITY_EDITOR
+        private static bool MaterialIsAsset(Material m) => UnityEditor.AssetDatabase.Contains(m);
+#else
+        private static bool MaterialIsAsset(Material m) => false;
+#endif
 
         // ============================= LEVEL LOADING =============================
 
@@ -142,7 +166,7 @@ namespace LogisticCaptain
 
         private void BuildWorld()
         {
-            if (levelRoot != null) Destroy(levelRoot.gameObject);
+            if (levelRoot != null) DestroyLevelRoot();
             levelRoot = new GameObject("Level_" + Level.id).transform;
             levelRoot.SetParent(transform, false);
             gates.Clear();
@@ -167,19 +191,30 @@ namespace LogisticCaptain
                 generator.baseFrequency = t.baseFrequency;
                 generator.persistence = t.persistence;
                 generator.ridgeBias = t.ridgeBias;
+                generator.domainWarp = t.domainWarp;
+                generator.ridgedMultifractal = t.ridgedMultifractal;
+                generator.erosionIterations = t.erosionIterations;
+                generator.masks = t.masks ?? new List<TerrainMaskDef>();
                 generator.plateHeight = t.plateHeight;
                 generator.plateRadius = t.plateRadius;
                 generator.plateBlendRadius = t.plateBlendRadius;
+                generator.surroundWidth = t.surroundWidth;
+                generator.surroundHeight = t.surroundHeight;
+                generator.surroundBlend = t.surroundBlend;
+                generator.valleyFloor = t.valleyFloor;
+                generator.treeLine = t.treeLine;
                 generator.originPlate = Level.start.ToVector2();
                 generator.destPlate = Level.finish.ToVector2();
                 generator.BuildTerrain();
             }
 
-            startPad = LevelBuilder.CreatePad("StartPad", Level.start, padRadius, padColorStart, 0f, levelRoot);
-            destPad = LevelBuilder.CreatePad("DestPad", Level.finish, padRadius, padColorDest, beaconHeight, levelRoot);
+            startPad = LevelBuilder.CreatePad("StartPad", Level.start, padRadius, padColorStart, levelRoot);
+            destPad = LevelBuilder.CreatePad("DestPad", Level.finish, padRadius, padColorDest, levelRoot);
             LevelBuilder.BuildObstacles(Level, levelRoot);
             for (int i = 0; i < Level.gates.Count; i++)
                 gates.Add(LevelBuilder.CreateGate(Level.gates[i], i, levelRoot));
+
+            LevelBuilder.SpawnScatter(Level);
         }
 
         private string BestKey() => "lc_best_" + Level.id + "_" + levelHash;

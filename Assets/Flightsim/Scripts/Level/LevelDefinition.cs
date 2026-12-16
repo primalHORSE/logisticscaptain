@@ -28,9 +28,33 @@ namespace LogisticCaptain
         public float baseFrequency = 0.00035f;
         public float persistence = 0.5f;
         public float ridgeBias = 0.15f;
+        public float domainWarp = 0.3f;         // 0 = off; higher bends the ridges more
+        public float ridgedMultifractal = 1f;   // 0 = off; 1 = full ridged-multifractal sharpness
+        public int erosionIterations = 24;      // talus-weathering passes (0 = off)
         public float plateHeight = 30f;         // elevation of the start and finish pads
         public float plateRadius = 40f;         // fully flat radius around each pad
         public float plateBlendRadius = 110f;   // hills blend back in over this distance
+        public float surroundWidth = 1500f;     // how far the mountain ring extends past the map edge
+        public float surroundHeight = 350f;     // mountain tops above the pads, in metres
+        public float surroundBlend = 250f;      // how far the slopes start rising from the map edge
+        public float valleyFloor = 35f;         // valley is levelled to this elevation; peaks rise above it (0 = natural noise floor)
+        public float treeLine = 170f;           // above this elevation the forest thins out to nothing
+        public bool solidTrees;                 // scattered trees have solid trunks: crash into the forest
+        public List<TerrainMaskDef> masks = new List<TerrainMaskDef>(); // designer ridges, passes and valleys
+    }
+
+    /// <summary>
+    /// A hand-placed feature that steers the procedural noise: a polyline in world
+    /// X/Z that raises a ridge, carves a pass, or cuts a valley corridor.
+    /// type: "ridge" | "pass" | "valley"; strength is a fraction of terrain.maxHillHeight.
+    /// </summary>
+    [Serializable]
+    public class TerrainMaskDef
+    {
+        public string type = "ridge";
+        public float widthMeters = 300f;   // full width of the affected band
+        public float strength = 0.4f;      // 0..1+ — fraction of maxHillHeight added or removed
+        public List<XZ> points = new List<XZ>();
     }
 
     [Serializable]
@@ -146,6 +170,19 @@ namespace LogisticCaptain
                 if (o == null) { problem = "empty obstacle"; return false; }
                 string t = (o.type ?? "").ToLowerInvariant();
                 if (t != "pylon" && t != "box") { problem = "unknown obstacle type '" + o.type + "'"; return false; }
+            }
+            if (terrain.masks != null)
+            {
+                foreach (TerrainMaskDef m in terrain.masks)
+                {
+                    if (m == null || m.points == null || m.points.Count < 2) { problem = "terrain mask needs at least 2 points"; return false; }
+                    string mt = (m.type ?? "").ToLowerInvariant();
+                    if (mt != "ridge" && mt != "pass" && mt != "valley") { problem = "unknown mask type '" + m.type + "'"; return false; }
+                    if (m.widthMeters < 10f) { problem = "mask widthMeters must be at least 10"; return false; }
+                    if (m.strength < 0f || m.strength > 2f) { problem = "mask strength must be 0..2"; return false; }
+                    foreach (XZ p in m.points)
+                        if (p == null) { problem = "empty mask point"; return false; }
+                }
             }
             return true;
         }

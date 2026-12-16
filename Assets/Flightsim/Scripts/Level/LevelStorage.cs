@@ -63,6 +63,9 @@ namespace LogisticCaptain
             }
 
             if (result.Count == 0) result.AddRange(BuiltInLevels.Create());
+
+            foreach (LevelDefinition def in result)
+                Debug.Log($"[Levels] Parsed '{def.name}' ({def.id}): {def.gates.Count} gates, {def.obstacles.Count} obstacles, terrain {def.terrain.size} m @ {def.terrain.heightResolution}, from {def.sourcePath ?? "(built-in)"}");
             return result;
         }
 
@@ -78,6 +81,23 @@ namespace LogisticCaptain
         public static void RewriteBuiltIns()
         {
             foreach (LevelDefinition builtIn in BuiltInLevels.Create()) Save(builtIn);
+        }
+
+        /// <summary>
+        /// Replaces stored files of shipped levels whose content has changed in this
+        /// build (hand-edited levels keep their content hash, so they are left alone).
+        /// </summary>
+        public static void RefreshChangedBuiltIns(List<LevelDefinition> loadedLevels)
+        {
+            foreach (LevelDefinition builtIn in BuiltInLevels.Create())
+            {
+                LevelDefinition stored = loadedLevels.Find(l => l.id == builtIn.id);
+                if (stored != null && stored.GetContentHash() != builtIn.GetContentHash())
+                {
+                    Save(builtIn);
+                    Debug.Log($"[Levels] Built-in '{builtIn.id}' updated to the shipped version.");
+                }
+            }
         }
     }
 }

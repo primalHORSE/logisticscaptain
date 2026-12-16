@@ -12,7 +12,9 @@ namespace LogisticCaptain
     ///   Q / E                  pedals (yaw left / right)
     ///   Left Shift / Left Ctrl collective up / down (the lever stays where you leave it)
     ///   Mouse wheel            fine collective
-    ///   T                      toggle SAS mode (attitude hold / rate command)
+    ///   T                      cycle SAS mode (attitude hold / rate command / off)
+    ///   Y                      SAS off (manual, no stability augmentation)
+    ///   8                      yaw assist on / off (heading hold + turn coordination)
     ///   K                      engine master (shut down in flight to practise autorotation)
     ///   R                      restart the level
     ///   N / B                  next / previous level
@@ -24,10 +26,14 @@ namespace LogisticCaptain
     ///   Y (north)              toggle SAS mode
     ///   Start                  restart
     ///
-    /// Joystick (flight stick)
+    /// Joystick (flight stick, e.g. Logitech Extreme 3D Pro)
     ///   Stick                  cyclic
     ///   Twist                  pedals
+    ///   Throttle flap          collective (absolute lever position)
     ///   Hat up / down          collective up / down
+    ///   Trigger (button 3)     cycle SAS mode (hold / rate / off)
+    ///   Side button (button 4) engine on / off
+    ///   Button 7               SAS off (manual, no stability augmentation)
     /// </summary>
     public class FlightControls : MonoBehaviour
     {
@@ -79,7 +85,7 @@ namespace LogisticCaptain
             float dt = Time.unscaledDeltaTime;
 
             float analogPitch = 0f, analogRoll = 0f, analogPedal = 0f, collectiveRate = 0f;
-            bool toggleSas = false, toggleEngine = false, restart = false, nextLevel = false, previousLevel = false;
+            bool toggleSas = false, toggleSasOff = false, toggleYawAssist = false, toggleEngine = false, restart = false, nextLevel = false, previousLevel = false;
             activeDeviceName = "Keyboard";
 
             // ---- Keyboard: held keys travel the stick, release re-centres it ----
@@ -98,10 +104,21 @@ namespace LogisticCaptain
                 if (kb.leftCtrlKey.isPressed) collectiveRate -= 1f;
 
                 toggleSas |= kb.tKey.wasPressedThisFrame;
+                toggleSasOff |= kb.yKey.wasPressedThisFrame;
+                toggleYawAssist |= kb.digit8Key.wasPressedThisFrame;
                 toggleEngine |= kb.kKey.wasPressedThisFrame;
                 restart |= kb.rKey.wasPressedThisFrame;
                 nextLevel |= kb.nKey.wasPressedThisFrame;
                 previousLevel |= kb.bKey.wasPressedThisFrame;
+
+                // The pause menu (Esc/P) also consumes R, N and B; skip our copy
+                // so a press does not act twice.
+                if (PauseMenu.Instance != null && PauseMenu.Instance.IsOpen)
+                {
+                    restart = false;
+                    nextLevel = false;
+                    previousLevel = false;
+                }
             }
             keyPitch = TravelKey(keyPitch, pitchKey, dt);
             keyRoll = TravelKey(keyRoll, rollKey, dt);
@@ -133,6 +150,32 @@ namespace LogisticCaptain
                 analogPitch += Shape(s.y);
                 if (stick.twist != null) analogPedal += Shape(stick.twist.ReadValue());
                 if (stick.hatswitch != null) collectiveRate += stick.hatswitch.ReadValue().y;
+
+                // Throttle flap on the stick base: absolute lever position,
+                // inverted (pulling the flap back raises collective). The
+                // Joystick convenience class has no throttle member, so pull the
+                // control off the raw control list ("Throttle" or the Extreme 3D
+                // Pro's "Z" axis). Only a recently moved axis counts, so a stale
+                // axis never fights the hat or the keyboard lever.
+                InputControl<float> throttle = FindJoystickControl(stick.allControls, "throttle", "z");
+                if (throttle != null)
+                    collective = Mathf.Clamp01(1f - throttle.ReadValue());
+
+                for (int i = 0; i < stick.allControls.Count; i++)
+                {
+                    InputControl c = stick.allControls[i];
+                    if (c.path == "" || c is not UnityEngine.InputSystem.Controls.ButtonControl b) continue;
+                    // Buttons are the last N controls on the device, indexed
+                    // 0..N-1 from the end (Extreme 3D Pro: trigger = button 3,
+                    // side button = button 4 on the silkscreen).
+                    int buttonIndex = stick.allControls.Count - 1 - i;
+                    if (b.wasPressedThisFrame)
+                    {
+                        if (buttonIndex == 2) toggleSas = true;
+                        else if (buttonIndex == 3) toggleEngine = true;
+                        else if (buttonIndex == 6) toggleSasOff = true; // stick button 7
+                    }
+                }
                 if (s.sqrMagnitude > 0.04f) activeDeviceName = "Joystick";
             }
 
@@ -162,7 +205,14 @@ namespace LogisticCaptain
                 else flightModel.Restart();
                 return; // commands were zeroed by the restart
             }
+            if (toggleYawAssist) flightModel.ToggleYawAssist();
             if (toggleSas) flightModel.ToggleSasMode();
+            else if (toggleSasOff)
+            {
+                // Y / stick button 7: drop straight into manual, no augmentation.
+                if (flightModel.sasMode != HelicopterFlightModel.SasMode.Off)
+                    flightModel.ToggleSasMode();
+            }
             if (toggleEngine) flightModel.ToggleEngine();
 
             flightModel.cyclicPitchCmd = cyclicPitch;
@@ -188,6 +238,28 @@ namespace LogisticCaptain
             mag = (mag - stickDeadzone) / (1f - stickDeadzone);
             mag = Mathf.Lerp(mag, mag * mag * mag, stickExpo);
             return Mathf.Sign(v) * mag;
+        }
+
+        /// <summary>
+        /// Finds the first attached axis control whose path ends with one of the
+        /// given control names (e.g. "throttle", "z"), ignoring synthetic
+        /// processors so the raw stick reading is used.
+        /// </summary>
+        private static InputControl<float> FindJoystickControl(UnityEngine.InputSystem.Utilities.ReadOnlyArray<InputControl> controls, params string[] names)
+        {
+            foreach (InputControl c in controls)
+            {
+                if (c.path == "" || c is not UnityEngine.InputSystem.Controls.AxisControl) continue;
+                string leaf = c.path;
+                int slash = leaf.LastIndexOf('/');
+                if (slash >= 0) leaf = leaf.Substring(slash + 1);
+                foreach (string name in names)
+                {
+                    if (leaf.Equals(name, System.StringComparison.OrdinalIgnoreCase))
+                        return (InputControl<float>)c;
+                }
+            }
+            return null;
         }
     }
 }

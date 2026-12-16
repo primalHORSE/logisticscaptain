@@ -15,8 +15,11 @@ namespace LogisticCaptain
 
         private static readonly List<Cylinder> cylinders = new List<Cylinder>();
         private static readonly List<Box> boxes = new List<Box>();
+        // Scattered tree trunks live in their own list so Overlaps can bail out
+        // quickly: there can be thousands of them, and most points touch none.
+        private static readonly List<Cylinder> trunks = new List<Cylinder>();
 
-        public static int Count => cylinders.Count + boxes.Count;
+        public static int Count => cylinders.Count + boxes.Count + trunks.Count;
 
         // Static state survives play sessions when domain reload is disabled.
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
@@ -26,6 +29,7 @@ namespace LogisticCaptain
         {
             cylinders.Clear();
             boxes.Clear();
+            trunks.Clear();
         }
 
         public static void AddCylinder(float x, float z, float radius, float y0, float y1)
@@ -45,9 +49,21 @@ namespace LogisticCaptain
             });
         }
 
+        /// <summary>Adds a scattered tree trunk as a thin collision cylinder.</summary>
+        public static void AddTrunk(float x, float z, float radius, float y0, float y1)
+            => trunks.Add(new Cylinder { x = x, z = z, radiusSq = radius * radius, y0 = y0, y1 = y1 });
+
         /// <summary>True when the world-space point lies inside any obstacle.</summary>
         public static bool Overlaps(Vector3 p)
         {
+            for (int i = 0; i < trunks.Count; i++)
+            {
+                Cylinder c = trunks[i];
+                if (p.y < c.y0 || p.y > c.y1) continue;
+                float dx = p.x - c.x, dz = p.z - c.z;
+                if (dx * dx + dz * dz <= c.radiusSq) return true;
+            }
+
             for (int i = 0; i < cylinders.Count; i++)
             {
                 Cylinder c = cylinders[i];

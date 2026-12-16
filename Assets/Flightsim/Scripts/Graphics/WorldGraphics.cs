@@ -82,5 +82,16 @@ namespace LogisticCaptain.Graphics
             volume.isGlobal = true;
             volume.priority = 10;
         }
+
+        /// <summary>The pause menu lives on its own GameObject, created with the volume.</summary>
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        private static void EnsurePauseMenu()
+        {
+            if (FindFirstObjectByType<PauseMenu>() == null)
+            {
+                var go = new GameObject("Pause Menu");
+                go.AddComponent<PauseMenu>();
+            }
+        }
     }
 }

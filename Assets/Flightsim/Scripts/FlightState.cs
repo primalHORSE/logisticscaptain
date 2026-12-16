@@ -44,6 +44,8 @@ namespace LogisticCaptain
         [System.NonSerialized] public float fuelKg;
         [System.NonSerialized] public bool engineOn;
         [System.NonSerialized] public string sasModeName = "ATT";
+        [System.NonSerialized] public bool sasOff;
+        [System.NonSerialized] public bool yawAssist;            // heading hold and turn coordination in yaw
 
         // ---- Environment ----
         [System.NonSerialized] public Vector3 windAtCraft;     // m/s, world
@@ -79,7 +81,9 @@ namespace LogisticCaptain
         [ContextMenu("Reset Config To Code Defaults")]
         private void ResetConfig()
         {
-            config = new HelicopterConfig();
+            // Reset in place: the flight model, visuals and ghost cache the reference,
+            // so swapping in a new instance would leave them simulating stale values.
+            JsonUtility.FromJsonOverwrite(JsonUtility.ToJson(new HelicopterConfig()), config);
         }
 
         public void NotifyCrash(float severity) => OnCrash?.Invoke(severity);

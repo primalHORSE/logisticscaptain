@@ -30,7 +30,7 @@ namespace LogisticCaptain
     public class HelicopterFlightModel : MonoBehaviour
     {
         public enum FlightPhase { Grounded, Airborne, Crashed }
-        public enum SasMode { AttitudeHold, RateCommand }
+        public enum SasMode { AttitudeHold, RateCommand, Off }
 
         [Header("References")]
         public FlightState state;
@@ -71,7 +71,11 @@ namespace LogisticCaptain
         // SAS integrators
         private float sasIntPitch, sasIntRoll, sasIntYaw;
 
-        // Ground contact
+        // Yaw assist (heading hold + turn coordination), toggled from the pilot seat.
+        private bool yawAssistEnabled = true;
+
+        // Ground contact. Sized with the config whenever it is picked up so Step can
+        // never index past the arrays, whatever the gearPoints count is at the time.
         private Vector3[] gearAnchors = new Vector3[0];
         private bool[] gearGripped = new bool[0];
         private int contactCount;
@@ -90,6 +94,7 @@ namespace LogisticCaptain
             if (state == null) state = FindFirstObjectByType<FlightState>();
             if (state == null) state = gameObject.AddComponent<FlightState>();
             cfg = state.config;
+            EnsureGearArrays();
 
             // The simulation integrates itself; keep Unity physics out of it.
             var body = GetComponent<Rigidbody>();
@@ -115,11 +120,7 @@ namespace LogisticCaptain
         public void Restart()
         {
             cfg = state.config;
-            if (gearAnchors.Length != cfg.gearPoints.Length)
-            {
-                gearAnchors = new Vector3[cfg.gearPoints.Length];
-                gearGripped = new bool[cfg.gearPoints.Length];
-            }
+            EnsureGearArrays();
             for (int i = 0; i < gearGripped.Length; i++) gearGripped[i] = false;
 
             Vector2 pad = TerrainGenerator.OriginPad;
@@ -138,6 +139,7 @@ namespace LogisticCaptain
             diskA1 = diskB1 = 0f;
             tailCommand = 0f;
             sasIntPitch = sasIntRoll = sasIntYaw = 0f;
+            yawAssistEnabled = true;
             collectiveCmd = cyclicPitchCmd = cyclicRollCmd = pedalCmd = 0f;
             engineRequested = true;
 
@@ -168,13 +170,37 @@ namespace LogisticCaptain
 
         public void ToggleSasMode()
         {
-            sasMode = sasMode == SasMode.AttitudeHold ? SasMode.RateCommand : SasMode.AttitudeHold;
+            // Off -> attitude hold -> rate command -> off.
+            sasMode = sasMode switch
+            {
+                SasMode.AttitudeHold => SasMode.RateCommand,
+                SasMode.RateCommand => SasMode.Off,
+                _ => SasMode.AttitudeHold,
+            };
             sasIntPitch = sasIntRoll = 0f;
+        }
+
+        public void ToggleYawAssist()
+        {
+            yawAssistEnabled = !yawAssistEnabled;
+            sasIntYaw = 0f;
+        }
+
+        /// <summary>(Re)sizes the per-gear-point arrays to match the live config.
+        /// Step indexes them by cfg.gearPoints every tick, so a config edit in the
+        /// Inspector between restarts must never leave them short.</summary>
+        private void EnsureGearArrays()
+        {
+            if (gearAnchors.Length == cfg.gearPoints.Length) return;
+            gearAnchors = new Vector3[cfg.gearPoints.Length];
+            gearGripped = new bool[cfg.gearPoints.Length];
         }
 
         private void FixedUpdate()
         {
             if (!simEnabled) return;
+            // Configs are edited live in the Inspector; keep the arrays in step.
+            EnsureGearArrays();
 
             prevPos = pos;
             prevRot = rot;
@@ -247,6 +273,15 @@ namespace LogisticCaptain
                 // On the skids the stick moves the disk directly, with reduced travel.
                 uP = cycP * 0.35f;
                 uR = cycR * 0.35f;
+                sasIntPitch = sasIntRoll = 0f;
+            }
+            else if (sasMode == SasMode.Off)
+            {
+                // No augmentation: the stick moves the swashplate directly.
+                // Only the rotor's own flapback remains, exactly like a real
+                // helicopter with the stability system off.
+                uP = cycP;
+                uR = cycR;
                 sasIntPitch = sasIntRoll = 0f;
             }
             else if (sasMode == SasMode.AttitudeHold)
@@ -399,10 +434,11 @@ namespace LogisticCaptain
             float pedal = Mathf.Clamp(pedalCmd, -1f, 1f);
             float yawRateCmd = (grounded && rpmFrac < 0.5f) ? 0f : pedal * cfg.sasYawRateMax / (1f + hSpeed / 25f);
             // Turn coordination: in a banked turn at speed the nose must follow the turn.
-            float coordinated = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 18f, hSpeed))
+            float yawAssist = yawAssistEnabled ? 1f : 0f;
+            float coordinated = yawAssist * Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 18f, hSpeed))
                               * cfg.gravity * Mathf.Tan(Mathf.Clamp(bankRight, -1f, 1f)) / Mathf.Max(hSpeed, 8f);
             float yawErr = yawRateCmd + coordinated - wL.y;
-            float headingHold = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 18f, hSpeed));
+            float headingHold = yawAssist * (1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 18f, hSpeed)));
             if (grounded) sasIntYaw = 0f;
             else sasIntYaw = Mathf.Clamp(
                 (sasIntYaw + yawErr * cfg.sasYawIntegralGain * dt) * (1f - (1f - headingHold) * dt * 2f), -0.3f, 0.3f);
@@ -662,7 +698,9 @@ namespace LogisticCaptain
             state.diskPitchDeg = diskA1 * Mathf.Rad2Deg;
             state.diskRollDeg = diskB1 * Mathf.Rad2Deg;
             state.tailRotorCommand = tailCommand;
-            state.sasModeName = sasMode == SasMode.AttitudeHold ? "ATT" : "RATE";
+            state.sasModeName = sasMode == SasMode.AttitudeHold ? "ATT" : (sasMode == SasMode.RateCommand ? "RATE" : "OFF");
+            state.sasOff = sasMode == SasMode.Off;
+            state.yawAssist = yawAssistEnabled;
 
             state.grounded = Phase == FlightPhase.Grounded;
             state.inAutorotation = !state.engineOn && Phase == FlightPhase.Airborne;
