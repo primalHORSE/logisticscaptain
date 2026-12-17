@@ -26,21 +26,22 @@ namespace LogisticCaptain
         [Header("Main rotor")]
         public float rotorRadius = 5.15f;          // m
         public float rotorRPMNominal = 390f;       // governed flight RPM
-        public float maxThrust = 19500f;           // N at full collective, nominal RPM, sea level
+        public float maxThrust = 23000f;           // N at full collective, nominal RPM, sea level
         [Range(0f, 0.5f)] public float flatPitchThrustFraction = 0.10f; // thrust left at zero collective
         public float rotorInertia = 1800f;         // kg*m^2, rotor + drivetrain (autorotation energy store)
         public float hubHeight = 1.3f;             // m, rotor hub above the CG
-        public float diskTiltMaxDeg = 9f;          // disk tilt at full cyclic
+        public float diskTiltMaxDeg = 10f;          // disk tilt at full cyclic
         public float diskResponseTime = 0.12f;     // s, flapping lag
-        public float hubStiffness = 14000f;        // N*m/rad of disk tilt (hub spring moment)
-        public float rotorPitchDamping = 7000f;    // N*m per rad/s
-        public float rotorRollDamping = 3200f;     // N*m per rad/s
-        public float flapbackDegPerMs = 0.06f;     // disk blow-back per m/s of airspeed (speed stability)
+        public float hubStiffness = 32000f;        // N*m/rad of disk tilt (hub spring moment)
+        public float rotorPitchDamping = 9000f;    // N*m per rad/s
+        public float rotorRollDamping = 5000f;     // N*m per rad/s
+        public float flapbackDegPerMs = 0.03f;     // disk blow-back per m/s of airspeed (speed stability)
         public float heaveDamping = 0.7f;          // 1/s, thrust change with flow through the disk
+        public float heaveDampingFadeSpeed = 25f;  // m/s of forward speed that halves it
         public float translationalLiftBonus = 0.12f; // extra thrust once in clean air (above ~20 m/s)
 
         [Header("Engine / drivetrain")]
-        public float engineMaxPower = 640f;        // kW shaft power
+        public float engineMaxPower = 1400f;        // kW shaft power
         public float engineSpoolRate = 1.5f;       // 1/s, torque slew as a fraction of max torque
         public float rotorStartTime = 12f;         // s from stopped rotor to flight RPM
         public float governorGain = 3f;            // 1/s RPM-hold stiffness
@@ -51,7 +52,7 @@ namespace LogisticCaptain
         public float fuelBurnKgPerKwh = 0.32f;
 
         [Header("Fuselage drag (Cd*A, m^2)")]
-        public float dragAreaFwd = 1.05f;          // along the nose axis
+        public float dragAreaFwd = 1.0f;          // along the nose axis
         public float dragAreaSide = 5.0f;          // side-on
         public float dragAreaVert = 8.0f;          // vertical
 
@@ -59,23 +60,28 @@ namespace LogisticCaptain
         public float tailArm = 6.3f;               // m, tail rotor / fin behind the CG
         public float tailRotorMaxThrust = 5200f;   // N at nominal RPM, sea level
         public float finArea = 1.2f;               // m^2 vertical fin
-        public float stabilizerArea = 1.0f;        // m^2 horizontal stabilizer
+        public float stabilizerArea = 0.5f;        // m^2 horizontal stabilizer
         public float stabilizerArm = 5.0f;         // m behind the CG
         public float tailLiftSlope = 3.0f;         // per rad
 
         [Header("Stability augmentation (SAS)")]
-        public float sasMaxPitchDeg = 15f;         // attitude commanded at full stick (attitude-hold mode)
-        public float sasMaxBankDeg = 30f;
+        public float pitchRateMaxDeg = 60f;        // deg/s at full stick
+        public float rollRateMaxDeg = 85f;
+        public float envelopePitchDeg = 32f;       // Envelope Limits: attitude caps
+        public float envelopeBankDeg = 55f;
+        [Range(0f, 1f)] public float envelopeMinCollective = 0.35f; // lowest lever, as a fraction of hover power
         public float sasAttitudeGain = 4f;         // stick units per rad of attitude error
         public float sasRateGain = 1.2f;           // stick units per rad/s
         public float sasIntegralGain = 1.5f;       // trims out flapback and CG offsets
-        public float rateCommandMax = 0.9f;        // rad/s at full stick (rate-command mode)
-        public float sasYawRateMax = 1.0f;         // rad/s at full pedal in the hover
+        public float sasYawRateMax = 1.3f;         // rad/s at full pedal in the hover
         public float sasYawGain = 1.6f;
         public float sasYawIntegralGain = 2.0f;    // heading hold in the hover
-        public bool hoverAssist = true;            // stick centred and slow: lean against drift
         public float hoverAssistDegPerMs = 2f;
-        public float hoverAssistMaxDeg = 10f;
+        public float hoverAssistMaxDeg = 20f;      // steepest attitude Auto-Hover uses to brake
+        public float hoverAssistDelay = 0.6f;      // s hands-off before Auto-Hover takes over
+        public float hoverAssistSlewDeg = 45f;     // deg/s it may change the held attitude
+        public float heightHoldGain = 0.16f;       // lever per m/s of climb, collective neutral
+        public float collectiveLeverSpeed = 2.2f;  // lever travel per second
 
         [Header("Environment")]
         public float airDensitySeaLevel = 1.225f;  // kg/m^3
@@ -110,7 +116,7 @@ namespace LogisticCaptain
         };
 
         [Header("Limits")]
-        public float maxIAS = 75f;                 // m/s, never-exceed (soft)
+        public float maxIAS = 95f;                 // m/s, never-exceed (soft)
         public float crashImpactSpeed = 6f;        // m/s closing speed on the skids that wrecks the craft
         public float landingMaxSinkSpeed = 2.4f;   // m/s, above this a touchdown counts as hard
         public float rolloverAngleDeg = 55f;       // tilt on the ground beyond which it rolls over

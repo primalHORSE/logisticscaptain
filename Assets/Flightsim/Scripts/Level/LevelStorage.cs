@@ -84,17 +84,21 @@ namespace LogisticCaptain
         }
 
         /// <summary>
-        /// Replaces stored files of shipped levels whose content has changed in this
-        /// build (hand-edited levels keep their content hash, so they are left alone).
+        /// Replaces stored files of shipped levels that differ from this build, medal
+        /// times included. Levels with other ids are never touched: copy a built-in
+        /// level under a new id to edit it.
         /// </summary>
         public static void RefreshChangedBuiltIns(List<LevelDefinition> loadedLevels)
         {
             foreach (LevelDefinition builtIn in BuiltInLevels.Create())
             {
                 LevelDefinition stored = loadedLevels.Find(l => l.id == builtIn.id);
-                if (stored != null && stored.GetContentHash() != builtIn.GetContentHash())
+                if (stored != null && JsonUtility.ToJson(stored) != JsonUtility.ToJson(builtIn))
                 {
                     Save(builtIn);
+                    // Play the new version right away: a ghost recorded on the outdated copy
+                    // would carry its hash and never be raced again.
+                    loadedLevels[loadedLevels.IndexOf(stored)] = builtIn;
                     Debug.Log($"[Levels] Built-in '{builtIn.id}' updated to the shipped version.");
                 }
             }

@@ -19,11 +19,12 @@ namespace LogisticCaptain
     /// A recorded run: who flew which level, how fast, the gate split times and a
     /// fixed-rate pose track. This is the unit that gets shared between players.
     ///
-    /// File format (little endian, .ghost), version 1:
+    /// File format (little endian, .ghost), version 2:
     ///   int32  magic 'LCGH'      int32  format version
-    ///   string levelId           string levelHash (see LevelDefinition.GetContentHash)
+    ///   string levelId           string levelHash (see GhostStorage.RunKey)
     ///   string playerName        float  finishTime (s)       int64 recordedAtTicks (UTC)
     ///   float  sampleRate (Hz)   int32  gateCount, float[gateCount] gate times (s)
+    ///   int32  respawns (version 2 and later)
     ///   int32  sampleCount, then per sample:
     ///          float x y z, float qx qy qz qw, float rotorFraction, float diskPitchDeg, float diskRollDeg
     /// Strings use BinaryWriter's length-prefixed UTF-8.
@@ -31,7 +32,10 @@ namespace LogisticCaptain
     public class GhostData
     {
         public const int Magic = 0x4847434C; // "LCGH"
-        public const int FormatVersion = 1;
+        public const int FormatVersion = 2;
+
+        /// <summary>A jump longer than this between two samples is a respawn, not flight.</summary>
+        private const float TeleportMetres = 12f;
 
         public string levelId = "";
         public string levelHash = "";
@@ -39,6 +43,7 @@ namespace LogisticCaptain
         public float finishTime;
         public long recordedAtTicks;
         public float sampleRate = 25f;
+        public int respawns;
         public float[] gateTimes = new float[0];
         public GhostSample[] samples = new GhostSample[0];
 
@@ -54,6 +59,7 @@ namespace LogisticCaptain
             w.Write(sampleRate);
             w.Write(gateTimes.Length);
             for (int i = 0; i < gateTimes.Length; i++) w.Write(gateTimes[i]);
+            w.Write(respawns);
             w.Write(samples.Length);
             for (int i = 0; i < samples.Length; i++)
             {
@@ -69,7 +75,7 @@ namespace LogisticCaptain
         {
             if (r.ReadInt32() != Magic) throw new InvalidDataException("not a ghost file");
             int version = r.ReadInt32();
-            if (version != FormatVersion) throw new InvalidDataException("unsupported ghost version " + version);
+            if (version < 1 || version > FormatVersion) throw new InvalidDataException("unsupported ghost version " + version);
 
             var d = new GhostData();
             d.levelId = r.ReadString();
@@ -84,9 +90,11 @@ namespace LogisticCaptain
             d.gateTimes = new float[gateCount];
             for (int i = 0; i < gateCount; i++) d.gateTimes[i] = r.ReadSingle();
 
+            if (version >= 2) d.respawns = r.ReadInt32();
             int count = r.ReadInt32();
             if (count < 0 || count > 2_000_000) throw new InvalidDataException("bad sample count");
             if (d.sampleRate < 1f || d.sampleRate > 240f) throw new InvalidDataException("bad sample rate");
+            if (!float.IsFinite(d.finishTime) || d.finishTime <= 0f) throw new InvalidDataException("bad finish time");
             if (headerOnly) return d;
 
             d.samples = new GhostSample[count];
@@ -98,6 +106,8 @@ namespace LogisticCaptain
                 s.rotor = r.ReadSingle();
                 s.diskPitch = r.ReadSingle();
                 s.diskRoll = r.ReadSingle();
+                if (!float.IsFinite(s.pos.sqrMagnitude) || !float.IsFinite(s.rot.x + s.rot.y + s.rot.z + s.rot.w))
+                    throw new InvalidDataException("bad sample " + i);
                 d.samples[i] = s;
             }
             return d;
@@ -112,6 +122,7 @@ namespace LogisticCaptain
             int j = Mathf.Min(i + 1, samples.Length - 1);
             float a = f - i;
             GhostSample p = samples[i], q = samples[j];
+            if ((p.pos - q.pos).sqrMagnitude > TeleportMetres * TeleportMetres) return p;
             return new GhostSample
             {
                 pos = Vector3.Lerp(p.pos, q.pos, a),
@@ -121,20 +132,65 @@ namespace LogisticCaptain
                 diskRoll = Mathf.Lerp(p.diskRoll, q.diskRoll, a),
             };
         }
+
+        /// <summary>
+        /// When was this ghost closest to a position? Compared with the race clock this
+        /// is the live gap. The search runs forward from <paramref name="cursor"/> (kept
+        /// by the caller), so a course that crosses itself cannot confuse it.
+        /// Returns a negative number when the ghost never came near.
+        /// </summary>
+        public float TimeNear(Vector3 position, ref int cursor, float maxDistance = 80f)
+        {
+            if (samples.Length == 0) return -1f;
+            int from = Mathf.Clamp(cursor - 10, 0, samples.Length - 1);
+            int to = Mathf.Min(samples.Length - 1, from + Mathf.CeilToInt(sampleRate * 6f));
+            int best = from;
+            float bestSq = float.MaxValue;
+            for (int i = from; i <= to; i++)
+            {
+                float sq = (samples[i].pos - position).sqrMagnitude;
+                if (sq < bestSq) { bestSq = sq; best = i; }
+            }
+            cursor = best;
+            return bestSq <= maxDistance * maxDistance ? best / sampleRate : -1f;
+        }
     }
 
     /// <summary>
     /// Ghost files live in <c>persistentDataPath/Ghosts/&lt;levelId&gt;/</c>. Your own best
-    /// run is saved as pb_&lt;name&gt;.ghost. Any other .ghost file dropped into the folder
-    /// (a friend's run, a downloaded one) is picked up too: the fastest valid ghost
-    /// for the level is the one that races you.
+    /// run is saved as pb_&lt;name&gt;_&lt;level version&gt;.ghost. Any other .ghost file dropped
+    /// into the folder (a friend's run, a downloaded one) is picked up too and races you.
     /// </summary>
     public static class GhostStorage
     {
+        /// <summary>
+        /// Raise this whenever a change to the clock or the flight model makes old times
+        /// unfair. 2: countdown start, sprung collective, WARDOGS-style assists.
+        /// </summary>
+        public const int RulesVersion = 2;
+
         private const string NameKey = "lc_player_name";
 
         public static string RootFolder => Path.Combine(Application.persistentDataPath, "Ghosts");
         public static string LevelFolder(string levelId) => Path.Combine(RootFolder, levelId);
+
+        /// <summary>Identifies what a time was set on: this exact level under these exact rules.</summary>
+        public static string RunKey(LevelDefinition level) => level.GetContentHash() + "-r" + RulesVersion;
+
+        private static string BestKey(string levelId, string runKey) => "lc_best_" + levelId + "_" + runKey;
+
+        /// <summary>Your best time, or float.MaxValue when you have not finished the level.</summary>
+        public static float LoadBestTime(string levelId, string runKey)
+        {
+            float best = PlayerPrefs.GetFloat(BestKey(levelId, runKey), float.MaxValue);
+            return float.IsFinite(best) && best > 0f ? best : float.MaxValue;
+        }
+
+        public static void SaveBestTime(string levelId, string runKey, float time)
+        {
+            PlayerPrefs.SetFloat(BestKey(levelId, runKey), time);
+            PlayerPrefs.Save();
+        }
 
         public static string PlayerName
         {
@@ -159,113 +215,127 @@ namespace LogisticCaptain
             return chars.Count == 0 ? "Pilot" : new string(chars.ToArray(), 0, Mathf.Min(chars.Count, 24));
         }
 
-        public static void SavePersonalBest(GhostData data)
+        private static string PersonalBestPath(string levelId, string playerName, string runKey)
         {
+            string version = Sanitize(runKey);
+            version = version.Substring(0, Mathf.Min(8, version.Length)) + "r" + RulesVersion;
+            return Path.Combine(LevelFolder(levelId), "pb_" + Sanitize(playerName) + "_" + version + ".ghost");
+        }
+
+        /// <summary>Saves your best run. Written to a side file first, so a crash mid-save cannot destroy the old ghost.</summary>
+        public static bool SavePersonalBest(GhostData data)
+        {
+            string temp = null;
             try
             {
-                string dir = LevelFolder(data.levelId);
-                Directory.CreateDirectory(dir);
-                string path = Path.Combine(dir, "pb_" + Sanitize(data.playerName) + ".ghost");
-                using (FileStream fs = File.Create(path))
+                string path = PersonalBestPath(data.levelId, data.playerName, data.levelHash);
+                Directory.CreateDirectory(LevelFolder(data.levelId));
+                temp = path + ".tmp";
+                using (FileStream fs = File.Create(temp))
                 using (var w = new BinaryWriter(fs))
                     data.Write(w);
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(temp, path);
+                return true;
             }
             catch (Exception e)
             {
                 Debug.LogWarning("[Ghost] Could not save ghost: " + e.Message);
+                try { if (temp != null && File.Exists(temp)) File.Delete(temp); } catch (Exception) { }
+                return false;
             }
         }
 
-        /// <summary>Fastest ghost for this exact version of the level, or null.</summary>
-        public static GhostData LoadFastest(string levelId, string levelHash)
+        /// <summary>Changes whenever a file is added to or removed from a level's ghost folder.</summary>
+        public static long FolderStamp(string levelId)
+        {
+            string dir = LevelFolder(levelId);
+            return Directory.Exists(dir) ? Directory.GetLastWriteTimeUtc(dir).Ticks : 0L;
+        }
+
+        public static GhostData LoadPersonalBest(string levelId, string runKey)
+        {
+            string path = PersonalBestPath(levelId, PlayerName, runKey);
+            GhostData data = File.Exists(path) ? TryRead(path, false) : null;
+            return Playable(data, levelId, runKey) && data.samples.Length > 1 ? data : null;
+        }
+
+        /// <summary>Other players' ghosts for this exact level version, fastest first, at most <paramref name="max"/>.</summary>
+        public static List<GhostData> LoadRivals(string levelId, string runKey, int max)
+        {
+            var result = new List<GhostData>();
+            string dir = LevelFolder(levelId);
+            if (!Directory.Exists(dir)) return result;
+
+            string own = Path.GetFileName(PersonalBestPath(levelId, PlayerName, runKey));
+            var found = new List<KeyValuePair<float, string>>();
+            foreach (string file in Directory.GetFiles(dir, "*.ghost"))
+            {
+                if (Path.GetFileName(file) == own) continue;
+                GhostData header = TryRead(file, true);
+                if (Playable(header, levelId, runKey)) found.Add(new KeyValuePair<float, string>(header.finishTime, file));
+            }
+            found.Sort((a, b) => a.Key.CompareTo(b.Key));
+            foreach (KeyValuePair<float, string> f in found)
+            {
+                if (result.Count >= max) break;
+                GhostData data = TryRead(f.Value, false);
+                if (data != null && data.samples.Length > 1) result.Add(data);
+            }
+            return result;
+        }
+
+        private static bool Playable(GhostData d, string levelId, string runKey)
+            => d != null && d.levelId == levelId && d.levelHash == runKey;
+
+        private static GhostData TryRead(string file, bool headerOnly)
         {
             try
             {
-                string dir = LevelFolder(levelId);
-                if (!Directory.Exists(dir)) return null;
-
-                string bestPath = null;
-                float bestTime = float.MaxValue;
-                foreach (string file in Directory.GetFiles(dir, "*.ghost"))
-                {
-                    try
-                    {
-                        using (FileStream fs = File.OpenRead(file))
-                        using (var r = new BinaryReader(fs))
-                        {
-                            GhostData header = GhostData.Read(r, true);
-                            if (header.levelId != levelId || header.levelHash != levelHash) continue;
-                            if (header.finishTime <= 0f || header.finishTime >= bestTime) continue;
-                            bestTime = header.finishTime;
-                            bestPath = file;
-                        }
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogWarning($"[Ghost] Ignoring {Path.GetFileName(file)}: {e.Message}");
-                    }
-                }
-
-                if (bestPath == null) return null;
-                using (FileStream fs = File.OpenRead(bestPath))
+                using (FileStream fs = File.OpenRead(file))
                 using (var r = new BinaryReader(fs))
-                {
-                    GhostData data = GhostData.Read(r, false);
-                    return data.samples.Length > 1 ? data : null;
-                }
+                    return GhostData.Read(r, headerOnly);
             }
             catch (Exception e)
             {
-                Debug.LogWarning("[Ghost] Could not load ghost: " + e.Message);
+                Debug.LogWarning($"[Ghost] Ignoring {Path.GetFileName(file)}: {e.Message}");
                 return null;
             }
         }
     }
 
-    /// <summary>Samples the flight model at a fixed rate while a run is in progress.</summary>
-    [DefaultExecutionOrder(200)] // after the flight model has stepped
-    public class GhostRecorder : MonoBehaviour
+    /// <summary>
+    /// Samples the flight on the race clock's own physics ticks, so sample k is the
+    /// exact pose at k / SampleRate seconds whatever the frame rate.
+    /// </summary>
+    public class GhostRecorder
     {
-        public const float SampleRate = 25f;
+        private const float TargetRate = 25f;
 
         private readonly List<GhostSample> samples = new List<GhostSample>(4096);
-        private HelicopterFlightModel model;
-        private FlightState state;
-        private float accumulator;
-        private bool recording;
+        private int ticksPerSample = 1;
+        private float sampleRate = TargetRate;
 
-        public bool IsRecording => recording;
+        public bool IsRecording { get; private set; }
 
-        public void Begin(HelicopterFlightModel flightModel, FlightState flightState)
+        /// <summary>Starts at time zero; call <see cref="Tick"/> with tick 0 straight after.</summary>
+        public void Begin(float tickSeconds)
         {
-            model = flightModel;
-            state = flightState;
             samples.Clear();
-            accumulator = 0f;
-            recording = model != null && state != null;
-            if (recording) Capture();
+            ticksPerSample = Mathf.Max(1, Mathf.RoundToInt(1f / (TargetRate * tickSeconds)));
+            sampleRate = 1f / (ticksPerSample * tickSeconds);
+            IsRecording = true;
         }
 
         public void Cancel()
         {
-            recording = false;
+            IsRecording = false;
             samples.Clear();
         }
 
-        private void FixedUpdate()
+        public void Tick(int tick, HelicopterFlightModel model, FlightState state)
         {
-            if (!recording) return;
-            accumulator += Time.fixedDeltaTime;
-            float interval = 1f / SampleRate;
-            while (accumulator >= interval)
-            {
-                accumulator -= interval;
-                Capture();
-            }
-        }
-
-        private void Capture()
-        {
+            if (!IsRecording || tick % ticksPerSample != 0) return;
             samples.Add(new GhostSample
             {
                 pos = model.SimPosition,
@@ -277,18 +347,19 @@ namespace LogisticCaptain
         }
 
         /// <summary>Stops recording and packages the run (trimmed to the finish time).</summary>
-        public GhostData Finish(string levelId, string levelHash, string playerName, float finishTime, List<float> gateTimes)
+        public GhostData Finish(string levelId, string runKey, string playerName, float finishTime, List<float> gateTimes, int respawns)
         {
-            recording = false;
-            int keep = Mathf.Min(samples.Count, Mathf.CeilToInt(finishTime * SampleRate) + 2);
+            IsRecording = false;
+            int keep = Mathf.Min(samples.Count, Mathf.CeilToInt(finishTime * sampleRate) + 2);
             var data = new GhostData
             {
                 levelId = levelId,
-                levelHash = levelHash,
+                levelHash = runKey,
                 playerName = playerName,
                 finishTime = finishTime,
                 recordedAtTicks = DateTime.UtcNow.Ticks,
-                sampleRate = SampleRate,
+                sampleRate = sampleRate,
+                respawns = respawns,
                 gateTimes = gateTimes.ToArray(),
                 samples = new GhostSample[keep],
             };
@@ -298,50 +369,78 @@ namespace LogisticCaptain
         }
     }
 
-    /// <summary>Shows a recorded run as a tinted copy of the helicopter, driven by the run clock.</summary>
+    /// <summary>One opponent on the track: a recorded run plus the see-through helicopter that replays it.</summary>
+    public class GhostRacer
+    {
+        public GhostData Data;
+        public bool IsOwn;
+        public Color Color;
+        public HelicopterVisual Visual;
+
+        /// <summary>Where the ghost is right now, for the name tag.</summary>
+        public Vector3 Position;
+        public bool Visible;
+    }
+
+    /// <summary>Replays a set of recorded runs against the race clock.</summary>
     public class GhostPlayer : MonoBehaviour
     {
-        private const float HideWithinMetres = 3f;
+        // A ghost fades out as it gets close, so flying through it never blocks the view.
+        private const float FadeStart = 22f;
+        private const float FadeEnd = 5f;
+        private const float MaxAlpha = 0.6f;
 
-        private HelicopterVisual visual;
+        private readonly List<GhostRacer> racers = new List<GhostRacer>();
+        public IReadOnlyList<GhostRacer> Racers => racers;
 
-        public GhostData Data { get; private set; }
-
-        public void SetGhost(GhostData data)
+        public void SetGhosts(GhostData own, List<GhostData> rivals)
         {
-            Data = data;
-            if (data == null)
-            {
-                if (visual != null) visual.gameObject.SetActive(false);
-                return;
-            }
-            if (visual == null) visual = HelicopterVisual.CreateGhost(FlightState.Instance != null ? FlightState.Instance.config : new HelicopterConfig());
+            Clear();
+            if (own != null) Add(own, true, 0);
+            if (rivals != null)
+                for (int i = 0; i < rivals.Count; i++) Add(rivals[i], false, i);
         }
 
-        /// <summary>Poses the ghost at run time t. Hidden when not racing or when it overlaps the player.</summary>
+        private void Add(GhostData data, bool own, int rivalIndex)
+        {
+            Color color = Brand.GhostColor(own, rivalIndex);
+            racers.Add(new GhostRacer
+            {
+                Data = data,
+                IsOwn = own,
+                Color = color,
+                Visual = HelicopterVisual.CreateGhost(
+                    FlightState.Instance != null ? FlightState.Instance.config : new HelicopterConfig(), color),
+            });
+        }
+
+        /// <summary>Poses every ghost at race time t. After its finish a ghost waits on the pad.</summary>
         public void Show(float t, bool visible, Vector3 playerPosition)
         {
-            if (visual == null) return;
-            if (Data == null || !visible)
+            foreach (GhostRacer g in racers)
             {
-                if (visual.gameObject.activeSelf) visual.gameObject.SetActive(false);
-                return;
+                GhostSample s = g.Data.Evaluate(t);
+                g.Position = s.pos;
+                float fade = Mathf.InverseLerp(FadeEnd, FadeStart, Vector3.Distance(s.pos, playerPosition));
+                g.Visible = visible && fade > 0.01f;
+                if (g.Visual.gameObject.activeSelf != g.Visible) g.Visual.gameObject.SetActive(g.Visible);
+                if (!g.Visible) continue;
+
+                g.Visual.SetGhostAlpha(fade * MaxAlpha);
+                g.Visual.transform.SetPositionAndRotation(s.pos, s.rot);
+                g.Visual.ghostRotorFraction = s.rotor;
+                g.Visual.ghostDiskPitch = s.diskPitch;
+                g.Visual.ghostDiskRoll = s.diskRoll;
             }
-
-            GhostSample s = Data.Evaluate(t);
-            bool near = (s.pos - playerPosition).sqrMagnitude < HideWithinMetres * HideWithinMetres;
-            if (visual.gameObject.activeSelf == near) visual.gameObject.SetActive(!near);
-            if (near) return;
-
-            visual.transform.SetPositionAndRotation(s.pos, s.rot);
-            visual.ghostRotorFraction = s.rotor;
-            visual.ghostDiskPitch = s.diskPitch;
-            visual.ghostDiskRoll = s.diskRoll;
         }
 
-        private void OnDestroy()
+        private void Clear()
         {
-            if (visual != null) Destroy(visual.gameObject);
+            foreach (GhostRacer g in racers)
+                if (g.Visual != null) Destroy(g.Visual.gameObject);
+            racers.Clear();
         }
+
+        private void OnDestroy() => Clear();
     }
 }

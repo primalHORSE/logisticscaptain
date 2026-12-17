@@ -1,78 +1,72 @@
-using System.Collections.Generic;
+using System.IO;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.UI;
 using UnityEngine.UI;
 
 namespace LogisticCaptain
 {
     /// <summary>
-    /// The pause menu: Esc opens a full-screen overlay that freezes the flight,
-    /// with resume, restart, a level list with personal bests, quick settings
-    /// (SAS, yaw assist, graphics quality) and quit. Styled to match the HUD:
-    /// dark glass panels, rounded corners, dim labels with bright values.
-    /// Everything is built in code; no prefabs or external assets.
+    /// Esc (or P) freezes the flight and opens this menu: resume, restart, level list
+    /// with medals and best times, and the flight settings. Built in code.
     /// </summary>
     public class PauseMenu : MonoBehaviour
     {
         public static PauseMenu Instance { get; private set; }
+        public static bool MenuOpen => Instance != null && Instance.IsOpen;
 
         public bool IsOpen { get; private set; }
 
-        // Palette shared with the HUD.
-        private static readonly Color Scrim = new Color(0.01f, 0.015f, 0.025f, 0.66f);
-        private static readonly Color PanelFill = new Color(0.043f, 0.055f, 0.078f, 0.94f);
-        private static readonly Color PanelBorder = new Color(1f, 1f, 1f, 0.10f);
-        private static readonly Color TextPrimary = new Color(0.925f, 0.945f, 0.965f, 1f);
-        private static readonly Color TextDim = new Color(0.60f, 0.65f, 0.71f, 1f);
-        private static readonly Color Teal = new Color(0.30f, 0.82f, 0.72f);
-        private static readonly Color Amber = new Color(1f, 0.72f, 0.20f);
-        private static readonly Color Red = new Color(0.95f, 0.33f, 0.28f);
-        private static readonly Color HoverFill = new Color(0.16f, 0.35f, 0.33f, 0.85f);
-        private static readonly Color IdleFill = new Color(1f, 1f, 1f, 0.06f);
+        private static readonly Vector2 TopLeft = new Vector2(0f, 1f), TopRight = new Vector2(1f, 1f), Centre = new Vector2(0.5f, 0.5f);
 
-        private Canvas canvas;
-        private RectTransform root;
-        private Text titleText;
-        private Text subtitleText;
+        private const float SettingsX = 296f, LevelsX = 636f;
+
+        private RectTransform root, panel, levelList;
         private Text statusText;
-        private RectTransform levelList;
-        private Text sasValue, yawValue, qualityValue;
-        private bool wasPaused;
-        private float closeGraceUntil;
+        private readonly System.Collections.Generic.List<System.Action> refreshers = new System.Collections.Generic.List<System.Action>();
+        private float settingY;
 
         private void Awake()
         {
             Instance = this;
-            BuildUI();
-            SetOpen(false);
+            FlightSettings.Load();
+            Build();
+            root.gameObject.SetActive(false);
         }
 
         private void OnDestroy()
         {
+            if (IsOpen) Time.timeScale = 1f;
             if (Instance == this) Instance = null;
         }
 
         private void Update()
         {
             Keyboard kb = Keyboard.current;
-            if (kb != null && (kb.escapeKey.wasPressedThisFrame || kb.pKey.wasPressedThisFrame))
+            if (kb == null) return;
+            if (kb.escapeKey.wasPressedThisFrame || kb.pKey.wasPressedThisFrame)
             {
-                // A short grace period stops one long press from reopening instantly.
-                if (Time.unscaledTime < closeGraceUntil) return;
                 if (IsOpen) Close();
                 else Open();
             }
+            else if (IsOpen)
+            {
+                if (kb.rKey.wasPressedThisFrame) RestartLevel();
+                else if (kb.nKey.wasPressedThisFrame) ChangeLevel(1);
+                else if (kb.bKey.wasPressedThisFrame) ChangeLevel(-1);
+            }
         }
 
-        // ============================= OPEN / CLOSE =============================
+        // ============================= ACTIONS =============================
 
         public void Open()
         {
             if (IsOpen) return;
+            EnsureEventSystem();
             IsOpen = true;
-            SetOpen(true);
-            wasPaused = Time.timeScale > 0f;
             Time.timeScale = 0f;
+            root.gameObject.SetActive(true);
             Refresh();
         }
 
@@ -80,73 +74,44 @@ namespace LogisticCaptain
         {
             if (!IsOpen) return;
             IsOpen = false;
-            SetOpen(false);
-            Time.timeScale = wasPaused ? 1f : 0f;
-            closeGraceUntil = Time.unscaledTime + 0.25f;
+            Time.timeScale = 1f;
+            root.gameObject.SetActive(false);
+            if (MissionManager.Instance != null) MissionManager.Instance.RefreshGhostsIfFolderChanged();
         }
 
-        public void Toggle()
+        /// <summary>Buttons need an EventSystem, and the scene does not contain one.</summary>
+        private static void EnsureEventSystem()
         {
-            if (IsOpen) Close();
-            else Open();
+            if (EventSystem.current != null || FindFirstObjectByType<EventSystem>() != null) return;
+            var go = new GameObject("EventSystem");
+            go.AddComponent<EventSystem>();
+            go.AddComponent<InputSystemUIInputModule>().AssignDefaultActions();
         }
-
-        private void SetOpen(bool open)
-        {
-            if (root != null) root.gameObject.SetActive(open);
-        }
-
-        // ============================= ACTIONS =============================
-
-        private void Resume() => Close();
 
         private void RestartLevel()
         {
-            Time.timeScale = wasPaused ? 1f : 0f; // the flight model expects real time
-            IsOpen = false;
-            SetOpen(false);
-            closeGraceUntil = Time.unscaledTime + 0.25f;
+            Close();
             if (MissionManager.Instance != null) MissionManager.Instance.Restart();
-            else FindFirstObjectByType<HelicopterFlightModel>()?.Restart();
+        }
+
+        private void ChangeLevel(int step)
+        {
+            if (MissionManager.Instance != null) SelectLevel(MissionManager.Instance.LevelIndex + step);
         }
 
         private void SelectLevel(int index)
         {
-            Time.timeScale = 1f;
-            wasPaused = false;
-            IsOpen = false;
-            SetOpen(false);
-            closeGraceUntil = Time.unscaledTime + 0.25f;
+            Close();
             if (MissionManager.Instance != null) MissionManager.Instance.LoadLevel(index);
         }
 
-        private void CycleSas()
+        private void OpenGhostFolder()
         {
-            var model = FindFirstObjectByType<HelicopterFlightModel>();
-            if (model != null) model.ToggleSasMode();
-            RefreshSettings();
-        }
-
-        private void CycleSasOff()
-        {
-            var model = FindFirstObjectByType<HelicopterFlightModel>();
-            if (model == null) return;
-            if (model.sasMode != HelicopterFlightModel.SasMode.Off) model.ToggleSasMode();
-            RefreshSettings();
-        }
-
-        private void ToggleYawAssist()
-        {
-            FindFirstObjectByType<HelicopterFlightModel>()?.ToggleYawAssist();
-            RefreshSettings();
-        }
-
-        private void CycleQuality()
-        {
-            int next = (QualitySettings.globalTextureMipmapLimit + 1) % 2; // 0 = full, 1 = half res
-            QualitySettings.globalTextureMipmapLimit = next;
-            QualitySettings.shadows = next == 0 ? ShadowQuality.All : ShadowQuality.HardOnly;
-            RefreshSettings();
+            MissionManager m = MissionManager.Instance;
+            if (m == null || m.Level == null) return;
+            string folder = GhostStorage.LevelFolder(m.Level.id);
+            Directory.CreateDirectory(folder);
+            Application.OpenURL(new System.Uri(folder).AbsoluteUri);
         }
 
         private void QuitGame()
@@ -162,269 +127,153 @@ namespace LogisticCaptain
 
         private void Refresh()
         {
+            foreach (System.Action refresh in refreshers) refresh();
             MissionManager m = MissionManager.Instance;
-            if (m != null)
-            {
-                titleText.text = m.Level != null ? m.Level.name.ToUpperInvariant() : "PAUSED";
-                subtitleText.text = "PAUSED";
-                statusText.text = m.status == MissionManager.MissionStatus.InFlight
-                    ? "RUN IN PROGRESS — THE CLOCK IS STOPPED WHILE THIS MENU IS OPEN"
-                    : m.status.ToString().ToUpperInvariant();
-                RebuildLevelList(m);
-            }
-            RefreshSettings();
-        }
-
-        private void RefreshSettings()
-        {
-            var model = FindFirstObjectByType<HelicopterFlightModel>();
-            var state = FlightState.Instance;
-            bool sasOff = model != null && model.sasMode == HelicopterFlightModel.SasMode.Off;
-            bool yaw = state == null || state.yawAssist;
-
-            sasValue.text = state == null ? "—" : state.sasModeName + (sasOff ? "  (Y)" : "  (T)");
-            sasValue.color = sasOff ? Amber : Teal;
-            yawValue.text = yaw ? "ON" : "OFF  (8)";
-            yawValue.color = yaw ? Teal : Amber;
-            qualityValue.text = QualitySettings.globalTextureMipmapLimit == 0 ? "FULL" : "PERFORMANCE";
+            if (m == null || m.Level == null) return;
+            statusText.text = m.Level.name + (m.status == MissionManager.MissionStatus.InFlight ? "   Run paused at " + Brand.FormatTime(m.elapsed) : "");
+            RebuildLevelList(m);
         }
 
         private void RebuildLevelList(MissionManager m)
         {
-            foreach (Transform child in levelList) Destroy(child.gameObject);
+            for (int i = levelList.childCount - 1; i >= 0; i--) Destroy(levelList.GetChild(i).gameObject);
 
-            var names = new List<string>();
-            for (int i = 0; i < m.Levels.Count; i++)
+            const float rowHeight = 44f;
+            int visible = Mathf.Min(m.Levels.Count, 9);
+            int first = Mathf.Clamp(m.LevelIndex - visible / 2, 0, m.Levels.Count - visible); // long lists scroll with N / B
+            for (int k = 0; k < visible; k++)
             {
-                LevelDefinition l = m.Levels[i];
-                float best = PlayerPrefs.HasKey("lc_best_" + l.id + "_" + l.GetContentHash())
-                    ? PlayerPrefs.GetFloat("lc_best_" + l.id + "_" + l.GetContentHash())
-                    : float.MaxValue;
-                names.Add(best == float.MaxValue
-                    ? "—"
-                    : float.IsFinite(best) ? FormatTime(best) : "—");
-            }
+                int index = first + k;
+                LevelDefinition l = m.Levels[index];
+                float best = GhostStorage.LoadBestTime(l.id, GhostStorage.RunKey(l));
+                bool done = best < float.MaxValue;
+                bool current = index == m.LevelIndex;
 
-            for (int i = 0; i < m.Levels.Count; i++)
-            {
-                int index = i;
-                bool current = i == m.LevelIndex;
-                RectTransform row = MakeRow("Level" + i, names[i], current);
-                Button b = row.gameObject.AddComponent<Button>();
-                b.targetGraphic = row.GetComponent<Image>();
-                b.onClick.AddListener(() => SelectLevel(index));
-                b.navigation = new Navigation { mode = Navigation.Mode.Automatic };
+                Button b = MakeButton("Level" + index, levelList, new Vector2(0f, -k * rowHeight), new Vector2(304f, 38f), () => SelectLevel(index));
+                b.GetComponent<Image>().color = current ? new Color(Brand.Turquoise.r, Brand.Turquoise.g, Brand.Turquoise.b, 0.28f) : Brand.Track;
+                Medal medal = done ? l.MedalFor(best) : Medal.None;
+                UiKit.Image("Medal", b.transform, new Vector2(0f, 0.5f), new Vector2(12f, 0f), new Vector2(12f, 12f),
+                    medal == Medal.None ? Brand.Track : Brand.MedalColor(medal), UiKit.Circle);
+                UiKit.Text("Name", b.transform, new Vector2(0f, 0.5f), new Vector2(34f, 0f), new Vector2(180f, 20f), 14, TextAnchor.MiddleLeft, Brand.Eggshell, true).text = l.name;
+                UiKit.Text("Best", b.transform, new Vector2(1f, 0.5f), new Vector2(-12f, 0f), new Vector2(90f, 20f), 14, TextAnchor.MiddleRight,
+                    done ? Brand.Eggshell : Brand.TextDim).text = done ? Brand.FormatTime(best) : "No time";
             }
         }
 
-        private static string FormatTime(float t)
+        // ============================= CONSTRUCTION =============================
+
+        private void Build()
         {
-            int m = Mathf.FloorToInt(t / 60f);
-            float s = t - m * 60f;
-            return m + ":" + s.ToString("00.0");
+            root = UiKit.Canvas("Pause Canvas", transform, 200, true);
+            Image scrim = UiKit.Image("Scrim", root, Centre, Vector2.zero, Vector2.zero, new Color(0.03f, 0.03f, 0.03f, 0.62f));
+            UiKit.Stretch(scrim.rectTransform);
+            scrim.raycastTarget = true; // eat clicks meant for the game
+
+            panel = UiKit.Panel("Panel", root, Centre, Vector2.zero, new Vector2(964f, 600f), Brand.PanelSolid);
+
+            // ---- Left: brand and actions ----
+            UiKit.Emblem(panel, TopLeft, new Vector2(40f, -24f), 176f, Brand.Turquoise);
+            UiKit.Text("Brand", panel, TopLeft, new Vector2(24f, -206f), new Vector2(232f, 18f), 14, TextAnchor.MiddleLeft, Brand.TextDim).text = Brand.Name;
+            UiKit.Text("Game", panel, TopLeft, new Vector2(24f, -226f), new Vector2(232f, 26f), 22, TextAnchor.MiddleLeft, Brand.Eggshell, true).text = "Logistics Captain";
+            statusText = UiKit.Text("Status", panel, TopLeft, new Vector2(24f, -256f), new Vector2(240f, 34f), 12, TextAnchor.UpperLeft, Brand.TextDim);
+            statusText.horizontalOverflow = HorizontalWrapMode.Wrap;
+
+            Action("Resume", -308f, Close, true);
+            Action("Restart", -356f, RestartLevel);
+            Action("Open ghost folder", -404f, OpenGhostFolder);
+            Action("Quit to desktop", -452f, QuitGame);
+            UiKit.Text("Share", panel, TopLeft, new Vector2(24f, -504f), new Vector2(236f, 60f), 12, TextAnchor.UpperLeft, Brand.TextDim).text =
+                "To race a friend, put their .ghost\nfile in the ghost folder for this\nlevel. It joins when you resume.";
+
+            // ---- Middle: settings ----
+            Heading("Controls", SettingsX, -26f);
+            settingY = -54f;
+            Setting("Key layout", () => FlightSettings.Layout == KeyLayout.MousePilot ? "Mouse pilot" : "Standard",
+                () => FlightSettings.Layout = FlightSettings.Layout == KeyLayout.Standard ? KeyLayout.MousePilot : KeyLayout.Standard);
+            Toggle("Mouse control", () => FlightSettings.MouseControl, v => FlightSettings.MouseControl = v);
+            Setting("Swipe left / right", () => FlightSettings.MouseSwipeYaw ? "Yaw" : "Roll", () => FlightSettings.MouseSwipeYaw = !FlightSettings.MouseSwipeYaw);
+            Toggle("Invert Y axis", () => FlightSettings.InvertY, v => FlightSettings.InvertY = v);
+            Setting("Sensitivity", () => Percent(FlightSettings.MouseSensitivity), () => FlightSettings.MouseSensitivity = Step(FlightSettings.MouseSensitivity, 0.1f));
+            Setting("Axis isolation", () => Percent(FlightSettings.AxisIsolation), () => FlightSettings.AxisIsolation = Step(FlightSettings.AxisIsolation, 0f));
+
+            settingY -= 16f;
+            Heading("Flight assists", SettingsX, settingY);
+            settingY -= 28f;
+            Toggle("Stability Assist", () => FlightSettings.StabilityAssist, v => FlightSettings.StabilityAssist = v);
+            Toggle("Auto-Hover Assist", () => FlightSettings.AutoHoverAssist, v => FlightSettings.AutoHoverAssist = v);
+            Toggle("Envelope Limits", () => FlightSettings.EnvelopeLimits, v => FlightSettings.EnvelopeLimits = v);
+            Toggle("Turn Coordination", () => FlightSettings.TurnCoordination, v => FlightSettings.TurnCoordination = v);
+
+            settingY -= 16f;
+            Heading("Race and display", SettingsX, settingY);
+            settingY -= 28f;
+            Setting("Ghosts", () => HUD.GhostModeName(FlightSettings.Ghosts), () =>
+            {
+                if (MissionManager.Instance != null) MissionManager.Instance.CycleGhostMode();
+            });
+            Setting("Textures", () => QualitySettings.globalTextureMipmapLimit == 0 ? "Full" : "Half",
+                () => QualitySettings.globalTextureMipmapLimit = 1 - Mathf.Min(1, QualitySettings.globalTextureMipmapLimit));
+
+            // ---- Right: levels ----
+            Heading("Levels", LevelsX, -26f);
+            levelList = UiKit.Rect("LevelList", panel, TopLeft, new Vector2(LevelsX, -58f), new Vector2(304f, 440f));
+            UiKit.Text("Keys", panel, new Vector2(1f, 0f), new Vector2(-24f, 18f), new Vector2(304f, 16f), 12, TextAnchor.MiddleRight, Brand.TextDim).text =
+                "Esc  Resume     R  Restart     N / B  Level";
         }
 
-        // ============================= UI CONSTRUCTION =============================
+        private static string Percent(float v) => Mathf.RoundToInt(v * 100f) + "%";
+        private static float Step(float v, float min) => v > 0.95f ? min : Mathf.Min(1f, Mathf.Round(v * 10f + 1f) / 10f);
 
-        private void BuildUI()
+        private void Heading(string text, float x, float y)
+            => UiKit.Text("Heading", panel, TopLeft, new Vector2(x, y), new Vector2(300f, 20f), 15, TextAnchor.MiddleLeft, Brand.Turquoise, true).text = text;
+
+        private void Action(string label, float y, UnityEngine.Events.UnityAction onClick, bool primary = false)
         {
-            var canvasGo = new GameObject("Pause Canvas");
-            canvasGo.transform.SetParent(transform, false);
-            canvas = canvasGo.AddComponent<Canvas>();
-            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-            canvas.sortingOrder = 200; // above the HUD
-            var scaler = canvasGo.AddComponent<CanvasScaler>();
-            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-            scaler.referenceResolution = new Vector2(1280f, 720f);
-            canvasGo.AddComponent<GraphicRaycaster>();
-
-            root = canvasGo.transform as RectTransform;
-
-            // Scrim behind the panel.
-            Image scrim = AddImage("Scrim", root, AnchorCentre(0.5f), AnchorCentre(0.5f), Vector2.zero, Vector2.zero, Scrim);
-            scrim.raycastTarget = true; // eat clicks meant for the HUD
-
-            RectTransform panel = MakePanel("Panel", root, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(760f, 560f));
-
-            MakeLabel("Title", panel, new Vector2(0f, 232f), new Vector2(700f, 34f), 26, TextAnchor.MiddleCenter, TextPrimary, FontStyle.Bold);
-            titleText = panel.Find("Title").GetComponent<Text>();
-            MakeLabel("Subtitle", panel, new Vector2(0f, 200f), new Vector2(700f, 20f), 13, TextAnchor.MiddleCenter, Amber, FontStyle.Normal);
-            subtitleText = panel.Find("Subtitle").GetComponent<Text>();
-            MakeLabel("Status", panel, new Vector2(0f, 176f), new Vector2(700f, 18f), 12, TextAnchor.MiddleCenter, TextDim, FontStyle.Normal);
-            statusText = panel.Find("Status").GetComponent<Text>();
-
-            // ---- Left column: actions ----
-            MakeSectionLabel("MISSION", panel, new Vector2(-185f, 142f));
-            AddButton("Resume", panel, new Vector2(-185f, 108f), "RESUME", Teal, Resume);
-            AddButton("Restart", panel, new Vector2(-185f, 62f), "RESTART LEVEL   (R)", TextPrimary, RestartLevel);
-            AddButton("Quit", panel, new Vector2(-185f, 16f), "QUIT TO DESKTOP", Red, QuitGame);
-
-            MakeSectionLabel("SETTINGS", panel, new Vector2(-185f, -40f));
-            sasValue = AddToggleRow("SasRow", panel, new Vector2(-185f, -74f), "STABILITY", "SAS", CycleSas);
-            yawValue = AddToggleRow("YawRow", panel, new Vector2(-185f, -112f), "YAW ASSIST", "YAW", ToggleYawAssist);
-            qualityValue = AddToggleRow("QualityRow", panel, new Vector2(-185f, -150f), "GRAPHICS", "QUALITY", CycleQuality);
-            AddButton("SasOffBtn", panel, new Vector2(-185f, -196f), "SAS OFF   (Y)", Amber, CycleSasOff);
-
-            // ---- Right column: level list ----
-            MakeSectionLabel("LEVELS", panel, new Vector2(160f, 142f));
-            levelList = new GameObject("LevelList", typeof(RectTransform)).GetComponent<RectTransform>();
-            levelList.SetParent(panel, false);
-            levelList.anchorMin = levelList.anchorMax = new Vector2(0.5f, 0.5f);
-            levelList.anchoredPosition = new Vector2(160f, 40f);
-            levelList.sizeDelta = new Vector2(380f, 240f);
-            var vl = levelList.gameObject.AddComponent<VerticalLayoutGroup>();
-            vl.spacing = 6f;
-            vl.childForceExpandHeight = false;
-            var fit = levelList.gameObject.AddComponent<ContentSizeFitter>();
-            fit.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
-            fit.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
-
-            // Footer hint.
-            MakeLabel("Hint", panel, new Vector2(0f, -252f), new Vector2(700f, 18f), 12,
-                TextAnchor.MiddleCenter, TextDim, FontStyle.Normal).text =
-                "ESC RESUME  ·  N / B CHANGE LEVEL  ·  H HELP";
+            Button b = MakeButton(label, panel, new Vector2(24f, y), new Vector2(232f, 40f), onClick);
+            if (primary) b.GetComponent<Image>().color = Brand.Turquoise;
+            UiKit.Text("Label", b.transform, new Vector2(0f, 0.5f), new Vector2(16f, 0f), new Vector2(200f, 22f), 15, TextAnchor.MiddleLeft,
+                primary ? Brand.NearBlack : Brand.Eggshell, true).text = label;
         }
 
-        private RectTransform MakeSectionLabel(string text, RectTransform parent, Vector2 pos)
+        private void Toggle(string label, System.Func<bool> get, System.Action<bool> set)
+            => Setting(label, () => get() ? "On" : "Off", () => set(!get()));
+
+        private void Setting(string label, System.Func<string> value, System.Action change)
         {
-            Text t = MakeLabel(text + "Label", parent, pos, new Vector2(300f, 16f), 12, TextAnchor.MiddleLeft, TextDim, FontStyle.Bold);
-            t.text = text;
-            return t.rectTransform;
+            UiKit.Text(label, panel, TopLeft, new Vector2(SettingsX, settingY), new Vector2(170f, 28f), 13, TextAnchor.MiddleLeft, Brand.Eggshell).text = label;
+            Button b = MakeButton(label + " Value", panel, new Vector2(SettingsX + 178f, settingY), new Vector2(122f, 28f), null);
+            Text t = UiKit.Text("Value", b.transform, Centre, Vector2.zero, new Vector2(116f, 22f), 13, TextAnchor.MiddleCenter, Brand.Eggshell, true);
+            System.Action refresh = () =>
+            {
+                t.text = value();
+                t.color = t.text == "Off" ? Brand.TextDim : Brand.Eggshell;
+            };
+            refreshers.Add(refresh);
+            b.onClick.AddListener(() =>
+            {
+                change();
+                FlightSettings.Save();
+                refresh();
+            });
+            settingY -= 33f;
         }
 
-        private Text MakeLabel(string name, RectTransform parent, Vector2 pos, Vector2 size, int fontSize,
-            TextAnchor anchor, Color color, FontStyle style)
+        private static Button MakeButton(string name, Transform parent, Vector2 pos, Vector2 size, UnityEngine.Events.UnityAction onClick)
         {
-            GameObject go = new GameObject(name, typeof(RectTransform));
-            RectTransform rt = go.GetComponent<RectTransform>();
-            rt.SetParent(parent, false);
-            rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = pos;
-            rt.sizeDelta = size;
-            Text t = go.AddComponent<Text>();
-            t.font = HUD.SharedFont;
-            t.fontSize = fontSize;
-            t.alignment = anchor;
-            t.color = color;
-            t.fontStyle = style;
-            t.raycastTarget = false;
-            return t;
-        }
-
-        private Button AddButton(string name, RectTransform parent, Vector2 pos, string label, Color accent, UnityEngine.Events.UnityAction onClick)
-        {
-            RectTransform rt = new GameObject(name, typeof(RectTransform)).GetComponent<RectTransform>();
-            rt.SetParent(parent, false);
-            rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = pos;
-            rt.sizeDelta = new Vector2(330f, 38f);
-
-            Image bg = rt.gameObject.AddComponent<Image>();
-            bg.sprite = HUD.SharedRoundedSprite;
-            bg.type = Image.Type.Sliced;
-            bg.color = IdleFill;
-
-            Button b = rt.gameObject.AddComponent<Button>();
+            Image bg = UiKit.Image(name, parent, TopLeft, pos, size, Brand.Track, UiKit.Rounded);
+            bg.raycastTarget = true;
+            Button b = bg.gameObject.AddComponent<Button>();
             b.targetGraphic = bg;
-            ColorBlock cb = b.colors;
-            cb.normalColor = Color.white;
-            cb.highlightedColor = new Color(0.85f, 1f, 0.97f);
-            cb.pressedColor = new Color(0.7f, 0.85f, 0.82f);
-            b.colors = cb;
-            b.onClick.AddListener(onClick);
-
-            Text t = MakeLabel(name + "Text", rt, Vector2.zero, new Vector2(300f, 24f), 15, TextAnchor.MiddleCenter, accent, FontStyle.Bold);
-            t.text = label;
-            t.transform.SetParent(rt, false);
+            ColorBlock colors = b.colors;
+            colors.normalColor = new Color(1f, 1f, 1f, 0.85f);
+            colors.highlightedColor = Color.white;
+            colors.selectedColor = new Color(1f, 1f, 1f, 0.85f);
+            colors.pressedColor = new Color(0.8f, 0.8f, 0.8f, 1f);
+            colors.colorMultiplier = 1.15f;
+            colors.fadeDuration = 0.05f;
+            b.colors = colors;
+            if (onClick != null) b.onClick.AddListener(onClick);
             return b;
         }
-
-        /// <summary>Label on the left, interactive value on the right; returns the value Text.</summary>
-        private Text AddToggleRow(string name, RectTransform parent, Vector2 pos, string caption, string valueText,
-            UnityEngine.Events.UnityAction onClick)
-        {
-            GameObject row = new GameObject(name, typeof(RectTransform));
-            RectTransform rt = row.GetComponent<RectTransform>();
-            rt.SetParent(parent, false);
-            rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = pos;
-            rt.sizeDelta = new Vector2(330f, 30f);
-
-            Text cap = MakeLabel(name + "Cap", rt, new Vector2(-80f, 0f), new Vector2(160f, 24f), 13, TextAnchor.MiddleLeft, TextDim, FontStyle.Bold);
-            cap.text = caption;
-
-            RectTransform val = new GameObject(name + "Val", typeof(RectTransform)).GetComponent<RectTransform>();
-            val.SetParent(rt, false);
-            val.anchorMin = val.anchorMax = new Vector2(0.5f, 0.5f);
-            val.anchoredPosition = new Vector2(95f, 0f);
-            val.sizeDelta = new Vector2(130f, 28f);
-            Image vbg = val.gameObject.AddComponent<Image>();
-            vbg.sprite = HUD.SharedRoundedSprite;
-            vbg.type = Image.Type.Sliced;
-            vbg.color = IdleFill;
-            Button b = val.gameObject.AddComponent<Button>();
-            b.targetGraphic = vbg;
-            b.onClick.AddListener(onClick);
-            Text vt = MakeLabel(name + "ValText", val, Vector2.zero, new Vector2(120f, 22f), 13, TextAnchor.MiddleCenter, Teal, FontStyle.Bold);
-            vt.text = valueText;
-            return vt;
-        }
-
-        private RectTransform MakeRow(string name, string best, bool current)
-        {
-            RectTransform rt = new GameObject(name, typeof(RectTransform)).GetComponent<RectTransform>();
-            rt.SetParent(levelList, false);
-
-            Image bg = rt.gameObject.AddComponent<Image>();
-            bg.sprite = HUD.SharedRoundedSprite;
-            bg.type = Image.Type.Sliced;
-            bg.color = current ? HoverFill : IdleFill;
-
-            LayoutElement le = rt.gameObject.AddComponent<LayoutElement>();
-            le.minHeight = 34f;
-            le.preferredHeight = 34f;
-
-            Text t = MakeLabel(name + "Text", rt, new Vector2(14f, 0f), new Vector2(350f, 26f), 14,
-                TextAnchor.MiddleLeft, current ? TextPrimary : TextDim, FontStyle.Bold);
-            t.text = (current ? "▸  " : "     ") + best;
-            return rt;
-        }
-
-        private Image AddImage(string name, RectTransform parent, Vector2 anchor, Vector2 pivot,
-            Vector2 pos, Vector2 size, Color color)
-        {
-            GameObject go = new GameObject(name, typeof(RectTransform));
-            RectTransform rt = go.GetComponent<RectTransform>();
-            rt.SetParent(parent, false);
-            rt.anchorMin = anchor;
-            rt.anchorMax = anchor;
-            rt.pivot = pivot;
-            rt.anchoredPosition = pos;
-            rt.sizeDelta = size;
-            Image img = go.AddComponent<Image>();
-            img.color = color;
-            return img;
-        }
-
-        private RectTransform MakePanel(string name, RectTransform parent, Vector2 anchor, Vector2 pivot, Vector2 pos, Vector2 size)
-        {
-            GameObject go = new GameObject(name, typeof(RectTransform));
-            RectTransform rt = go.GetComponent<RectTransform>();
-            rt.SetParent(parent, false);
-            rt.anchorMin = rt.anchorMax = anchor;
-            rt.pivot = pivot;
-            rt.anchoredPosition = pos;
-            rt.sizeDelta = size;
-            Image bg = rt.gameObject.AddComponent<Image>();
-            bg.sprite = HUD.SharedRoundedSprite;
-            bg.type = Image.Type.Sliced;
-            bg.color = PanelFill;
-            Outline border = go.AddComponent<Outline>();
-            border.effectColor = PanelBorder;
-            border.effectDistance = new Vector2(1f, -1f);
-            return rt;
-        }
-
-        private static Vector2 AnchorCentre(float v) => new Vector2(v, v);
     }
 }

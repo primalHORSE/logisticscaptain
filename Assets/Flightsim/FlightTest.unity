@@ -154,7 +154,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.HelicopterVisual
   rotorVisualDegPerSec: 1100
   spinVisuals: 1
-  bodyColor: {r: 0.15, g: 0.35, b: 0.75, a: 1}
+  bodyColor: {r: 0.085, g: 0.085, b: 0.09, a: 1}
   trimColor: {r: 0.12, g: 0.12, b: 0.13, a: 1}
   glassColor: {r: 0.05, g: 0.08, b: 0.12, a: 1}
 --- !u!114 &13513382
@@ -170,9 +170,8 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.FlightControls
   flightModel: {fileID: 0}
-  keyStickRate: 3
-  keyCenterRate: 4
-  collectiveLeverRate: 0.35
+  keyStickRate: 5
+  keyCenterRate: 7
   stickDeadzone: 0.08
   stickExpo: 0.35
 --- !u!114 &13513383
@@ -190,7 +189,6 @@ MonoBehaviour:
   state: {fileID: 0}
   physicsSubsteps: 8
   simEnabled: 1
-  sasMode: 0
 --- !u!114 &13513384
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -210,19 +208,19 @@ MonoBehaviour:
     inertiaRoll: 1100
     rotorRadius: 5.15
     rotorRPMNominal: 390
-    maxThrust: 19500
+    maxThrust: 23000
     flatPitchThrustFraction: 0.1
     rotorInertia: 1800
     hubHeight: 1.3
-    diskTiltMaxDeg: 9
+    diskTiltMaxDeg: 10
     diskResponseTime: 0.12
-    hubStiffness: 14000
-    rotorPitchDamping: 7000
-    rotorRollDamping: 3200
-    flapbackDegPerMs: 0.06
+    hubStiffness: 32000
+    rotorPitchDamping: 9000
+    rotorRollDamping: 5000
+    flapbackDegPerMs: 0.03
     heaveDamping: 0.7
     translationalLiftBonus: 0.12
-    engineMaxPower: 640
+    engineMaxPower: 1400
     engineSpoolRate: 1.5
     rotorStartTime: 12
     governorGain: 3
@@ -231,25 +229,21 @@ MonoBehaviour:
     profilePowerKw: 140
     fuelCapacityKg: 260
     fuelBurnKgPerKwh: 0.32
-    dragAreaFwd: 1.05
+    dragAreaFwd: 1.0
     dragAreaSide: 5
     dragAreaVert: 8
     tailArm: 6.3
     tailRotorMaxThrust: 5200
     finArea: 1.2
-    stabilizerArea: 1
+    stabilizerArea: 0.5
     stabilizerArm: 5
     tailLiftSlope: 3
-    sasMaxPitchDeg: 15
-    sasMaxBankDeg: 30
     sasAttitudeGain: 4
     sasRateGain: 1.2
     sasIntegralGain: 1.5
-    rateCommandMax: 0.9
-    sasYawRateMax: 1
+    sasYawRateMax: 1.3
     sasYawGain: 1.6
     sasYawIntegralGain: 2
-    hoverAssist: 1
     hoverAssistDegPerMs: 2
     hoverAssistMaxDeg: 10
     airDensitySeaLevel: 1.225
@@ -273,7 +267,7 @@ MonoBehaviour:
     - {x: 0, y: 0.3, z: -6.4}
     - {x: 0, y: 1, z: -6.4}
     - {x: 0, y: 1.5, z: 0}
-    maxIAS: 75
+    maxIAS: 95
     crashImpactSpeed: 6
     landingMaxSinkSpeed: 2.4
     rolloverAngleDeg: 55
@@ -658,12 +652,10 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::LogisticCaptain.MissionManager
   padRadius: 14
-  padColorStart: {r: 0.1, g: 0.8, b: 0.2, a: 1}
-  padColorDest: {r: 1, g: 0.85, b: 0.1, a: 1}
-  beaconHeight: 250
+  padColorStart: {r: 0.25, g: 0.79, b: 0.82, a: 1}
+  padColorDest: {r: 0.97, g: 0.96, b: 0.94, a: 1}
   settleTime: 1.5
   settleSpeed: 0.5
-  ghostEnabled: 1
 --- !u!114 &623080309
 MonoBehaviour:
   m_ObjectHideFlags: 0

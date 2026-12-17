@@ -24,6 +24,28 @@ namespace LogisticCaptain
             return mat;
         }
 
+        /// <summary>
+        /// See-through unlit material for ghosts. Starts from Resources/GhostMaterial, which
+        /// also makes a standalone build keep the transparent HDRP/Unlit shader variant.
+        /// </summary>
+        public static Material CreateGhost(Color color)
+        {
+            Material template = Resources.Load<Material>("GhostMaterial");
+            Material mat = template != null && template.shader != null && template.shader.isSupported
+                ? new Material(template)
+                : Create(true);
+            if (mat == null) return null;
+            if (mat.HasProperty("_SurfaceType"))
+            {
+                mat.SetFloat("_SurfaceType", 1f);       // transparent
+                mat.SetFloat("_BlendMode", 0f);         // alpha blend
+                mat.SetFloat("_TransparentZWrite", 1f); // parts hide each other instead of stacking up
+                UnityEngine.Rendering.HighDefinition.HDMaterial.ValidateMaterial(mat);
+            }
+            SetColor(mat, color);
+            return mat;
+        }
+
         /// <summary>Sets the main colour whatever the shader calls it.</summary>
         public static void SetColor(Material mat, Color color)
         {

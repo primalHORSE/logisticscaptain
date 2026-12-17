@@ -18,8 +18,10 @@ namespace LogisticCaptain
         public bool spinVisuals = true;
 
         [Header("Colours")]
-        public Color bodyColor = new Color(0.15f, 0.35f, 0.75f);
+        public Color bodyColor = new Color(0.085f, 0.085f, 0.09f);
         public Color trimColor = new Color(0.12f, 0.12f, 0.13f);
+        [Tooltip("primalHORSE turquoise: boom, fin and stabilizer, and the emblem on the doors.")]
+        public Color accentColor = new Color(0.25f, 0.79f, 0.82f);
         public Color glassColor = new Color(0.05f, 0.08f, 0.12f);
 
         public Transform mainRotor { get; private set; }
@@ -32,7 +34,11 @@ namespace LogisticCaptain
         public float ghostDiskRoll { get; set; }
 
         private static bool spawningGhost;
+        private static Color spawningGhostColor;
         private bool isGhost;
+        private Color ghostColor;
+        private Material accentMat, emblemMat, finEmblemMat, ghostMat;
+        private readonly System.Collections.Generic.List<Object> owned = new System.Collections.Generic.List<Object>();
         private FlightState state;
         private Material bodyMat, trimMat, glassMat, bladeMat, strobeMat;
         private Light strobeLight;
@@ -40,10 +46,11 @@ namespace LogisticCaptain
         private float tailSpinAngle;
 
         /// <summary>Spawns an unbound copy driven by recorded ghost data instead of the live flight state.</summary>
-        public static HelicopterVisual CreateGhost(HelicopterConfig cfg)
+        public static HelicopterVisual CreateGhost(HelicopterConfig cfg, Color color)
         {
             var go = new GameObject("Ghost Helicopter");
             spawningGhost = true;
+            spawningGhostColor = color;
             var visual = go.AddComponent<HelicopterVisual>();
             spawningGhost = false;
             go.SetActive(false);
@@ -53,25 +60,33 @@ namespace LogisticCaptain
         private void Awake()
         {
             isGhost = spawningGhost;
-            if (isGhost)
-            {
-                // A ghost is dressed in translucent cyan so it reads as a replay.
-                bodyColor = new Color(0.35f, 0.8f, 1f);
-                glassColor = new Color(0.2f, 0.5f, 0.7f);
-                spinVisuals = true;
-            }
+            ghostColor = spawningGhostColor;
             state = GetComponent<FlightState>();
             if (state == null) state = FindFirstObjectByType<FlightState>();
             if (state == null && !isGhost) state = gameObject.AddComponent<FlightState>();
 
-            bodyMat = HeliMaterials.CreatePaint(bodyColor, ProceduralTextures.PaintSkin(bodyColor, 2048), ProceduralTextures.SkinNormal(2048));
-            trimMat = HeliMaterials.CreatePaint(trimColor, null, ProceduralTextures.SkinNormal(1024, 8, 3));
-            glassMat = HeliMaterials.CreateGlass(glassColor);
-            bladeMat = HeliMaterials.CreateBlades(ProceduralTextures.BladeSkin(new Color(0.1f, 0.1f, 0.11f)));
-            strobeMat = HeliMaterials.CreateEmissive(new Color(12f, 12f, 12f));
-            var navRed = HeliMaterials.CreateEmissive(new Color(9f, 0.15f, 0.15f));
-            var navGreen = HeliMaterials.CreateEmissive(new Color(0.15f, 9f, 0.3f));
-            var navWhite = HeliMaterials.CreateEmissive(new Color(9f, 9f, 8f));
+            Material navRed = null, navGreen = null, navWhite = null;
+            if (isGhost)
+            {
+                // One flat material, no 2048 px paint textures: several ghosts stay cheap.
+                spinVisuals = true;
+                ghostMat = Own(MaterialUtil.CreateGhost(ghostColor));
+            }
+            else
+            {
+                Texture2D panels = Own(ProceduralTextures.SkinNormal(2048));
+                bodyMat = Own(HeliMaterials.CreatePaint(bodyColor, Own(ProceduralTextures.PaintSkin(bodyColor, 2048)), panels));
+                accentMat = Own(HeliMaterials.CreatePaint(accentColor, Own(ProceduralTextures.PaintSkin(accentColor, 1024)), panels));
+                emblemMat = Own(HeliMaterials.CreateComposite(Brand.Turquoise));
+                finEmblemMat = Own(HeliMaterials.CreateComposite(Brand.Eggshell));
+                trimMat = Own(HeliMaterials.CreatePaint(trimColor, null, Own(ProceduralTextures.SkinNormal(1024, 8, 3))));
+                glassMat = Own(HeliMaterials.CreateGlass(glassColor));
+                bladeMat = Own(HeliMaterials.CreateBlades(Own(ProceduralTextures.BladeSkin(new Color(0.1f, 0.1f, 0.11f)))));
+                strobeMat = Own(HeliMaterials.CreateEmissive(new Color(12f, 12f, 12f)));
+                navRed = Own(HeliMaterials.CreateEmissive(new Color(9f, 0.15f, 0.15f)));
+                navGreen = Own(HeliMaterials.CreateEmissive(new Color(0.15f, 9f, 0.3f)));
+                navWhite = Own(HeliMaterials.CreateEmissive(new Color(9f, 9f, 8f)));
+            }
 
             HelicopterConfig cfg = null;
             if (state != null) cfg = state.config;
@@ -83,6 +98,12 @@ namespace LogisticCaptain
                 state.mainRotor = mainRotor;
                 state.tailRotor = tailRotor;
             }
+        }
+
+        private T Own<T>(T asset) where T : Object
+        {
+            if (asset != null) owned.Add(asset);
+            return asset;
         }
 
         private void BuildHeli(HelicopterConfig cfg, Material navRed, Material navGreen, Material navWhite)
@@ -103,11 +124,13 @@ namespace LogisticCaptain
             // Tapered tail boom, fin and stabilizer with endplate fences
             float boomStart = -1.2f;
             float boomLen = tail - 1.2f;
-            AddMesh("Boom", HeliMeshes.TaperedTube(0.4f, 0.15f, boomLen, 24), new Vector3(0f, 0.28f, boomStart - boomLen), Quaternion.identity, Vector3.one, bodyMat);
-            AddMesh("Fin", HeliMeshes.Fin(), new Vector3(0f, 0.3f, -tail - 0.05f), Quaternion.Euler(-12f, 0f, 0f), Vector3.one, bodyMat);
-            Part(PrimitiveType.Cube, "Stabilizer", new Vector3(0f, 0.28f, -cfg.stabilizerArm), Vector3.zero, new Vector3(2.2f, 0.05f, 0.5f), bodyMat);
+            AddMesh("Boom", HeliMeshes.TaperedTube(0.15f, 0.4f, boomLen, 24), new Vector3(0f, 0.28f, boomStart - boomLen), Quaternion.identity, Vector3.one, accentMat);
+            AddMesh("Fin", HeliMeshes.Fin(), new Vector3(0f, 0.3f, -tail - 0.05f), Quaternion.Euler(-12f, 0f, 0f), Vector3.one, accentMat);
+            Part(PrimitiveType.Cube, "Stabilizer", new Vector3(0f, 0.28f, -cfg.stabilizerArm), Vector3.zero, new Vector3(2.2f, 0.05f, 0.5f), accentMat);
             for (int side = -1; side <= 1; side += 2)
                 Part(PrimitiveType.Cube, "StabilizerFence", new Vector3(side * 1.08f, 0.42f, -cfg.stabilizerArm), Vector3.zero, new Vector3(0.04f, 0.32f, 0.55f), trimMat);
+
+            if (!isGhost) AddEmblems(tail);
 
             // Skids with upturned front ends
             for (int side = -1; side <= 1; side += 2)
@@ -135,10 +158,13 @@ namespace LogisticCaptain
             LightPod("NavLightR", new Vector3(skidX + 0.02f, skidY + 0.12f, 0.6f), navGreen);
             LightPod("TailLight", new Vector3(0f, 0.4f, -tail - 0.4f), navWhite);
             var strobeGo = LightPod("Strobe", new Vector3(0f, 1.55f, -tail - 0.1f), strobeMat);
-            strobeLight = strobeGo.AddComponent<Light>();
-            strobeLight.type = LightType.Point;
-            strobeLight.range = 14f;
-            strobeLight.color = Color.red;
+            if (!isGhost)
+            {
+                strobeLight = strobeGo.AddComponent<Light>();
+                strobeLight.type = LightType.Point;
+                strobeLight.range = 14f;
+                strobeLight.color = Color.red;
+            }
 
             // Main rotor: mast, hub, four airfoil blades
             Part(PrimitiveType.Cylinder, "Mast", new Vector3(0f, (cfg.hubHeight + 0.9f) * 0.5f, 0f), Vector3.zero,
@@ -167,7 +193,7 @@ namespace LogisticCaptain
             go.transform.localPosition = localPos;
             go.transform.localRotation = Quaternion.Euler(localEuler);
             go.transform.localScale = localScale;
-            if (mat != null) go.GetComponent<MeshRenderer>().sharedMaterial = mat;
+            Dress(go.GetComponent<MeshRenderer>(), mat);
             return go.transform;
         }
 
@@ -181,9 +207,8 @@ namespace LogisticCaptain
             var filter = go.AddComponent<MeshFilter>();
             filter.sharedMesh = mesh;
             var renderer = go.AddComponent<MeshRenderer>();
-            renderer.sharedMaterial = mat;
-            renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
-            renderer.receiveShadows = true;
+            owned.Add(mesh);
+            Dress(renderer, mat);
             return go.transform;
         }
 
@@ -195,8 +220,55 @@ namespace LogisticCaptain
             go.transform.SetParent(transform, false);
             go.transform.localPosition = localPos;
             go.transform.localScale = Vector3.one * 0.08f;
-            if (mat != null) go.GetComponent<MeshRenderer>().sharedMaterial = mat;
+            Dress(go.GetComponent<MeshRenderer>(), mat);
             return go;
+        }
+
+        /// <summary>Ghosts wear one see-through material and cast no shadow.</summary>
+        private void Dress(MeshRenderer renderer, Material mat)
+        {
+            if (isGhost) mat = ghostMat;
+            if (mat != null) renderer.sharedMaterial = mat;
+            renderer.shadowCastingMode = isGhost
+                ? UnityEngine.Rendering.ShadowCastingMode.Off
+                : UnityEngine.Rendering.ShadowCastingMode.On;
+            renderer.receiveShadows = !isGhost;
+        }
+
+        /// <summary>The pH emblem: wrapped over both cabin sides, and flat on the fin.</summary>
+        private void AddEmblems(float tail)
+        {
+            const float size = 0.95f, lift = 0.012f;
+            Vector3 cabin = new Vector3(0f, -0.05f, 0.15f); // where the fuselage mesh sits
+            for (int side = -1; side <= 1; side += 2)
+            {
+                Vector3[] v = BrandMark.Vertices();
+                for (int i = 0; i < v.Length; i++)
+                {
+                    // Seen from outside, "right" is toward the nose on the right-hand side and toward the tail on the left.
+                    float z = -0.5f + side * v[i].x * size, y = v[i].y * size;
+                    float r = HeliMeshes.FuselageRadius(z) + lift;
+                    v[i] = new Vector3(side * Mathf.Sqrt(Mathf.Max(0f, r * r - y * y)), y, z);
+                }
+                AddMesh("Emblem", BrandMark.CreateMesh(v, false), cabin, Quaternion.identity, Vector3.one, emblemMat);
+                AddMesh("FinEmblem", BrandMark.CreateMesh(), new Vector3(side * 0.052f, 0.83f, -tail - 0.19f),
+                    Quaternion.Euler(0f, -90f * side, 0f), Vector3.one * 0.72f, finEmblemMat);
+            }
+        }
+
+        /// <summary>Opacity of a ghost, 0..1.</summary>
+        public void SetGhostAlpha(float alpha)
+        {
+            Color c = ghostColor;
+            c.a = alpha;
+            MaterialUtil.SetColor(ghostMat, c);
+        }
+
+        private void OnDestroy()
+        {
+            // Runtime-made meshes and materials are not freed with the GameObject.
+            foreach (Object o in owned)
+                if (o != null) Destroy(o);
         }
 
         /// <summary>
@@ -206,23 +278,22 @@ namespace LogisticCaptain
         /// </summary>
         private void BuildBlades(Transform hub, float radius, int count, float chord, bool tailRotorLayout)
         {
-            Mesh mesh = HeliMeshes.Blade(chord);
+            Mesh mesh = HeliMeshes.Blade(1f); // unit chord and span, sized by the transform
+            owned.Add(mesh);
             for (int i = 0; i < count; i++)
             {
                 float angle = 360f / count * i;
-                Quaternion q = tailRotorLayout ? Quaternion.Euler(angle, 0f, 0f) : Quaternion.Euler(0f, angle, 0f);
+                // The tail rotor's blades lie flat in the YZ plane: chord along the disc, not across it.
+                Quaternion q = tailRotorLayout ? Quaternion.Euler(angle, 0f, 0f) * Quaternion.Euler(0f, 0f, 90f) : Quaternion.Euler(0f, angle, 0f);
                 var go = new GameObject("Blade");
                 go.transform.SetParent(hub, false);
                 go.transform.localRotation = q;
-                go.transform.localPosition = q * Vector3.forward * (radius * 0.5f); // root at hub, tip at radius
+                go.transform.localPosition = Vector3.zero; // the mesh runs from the root (hub) to the tip
                 var filter = go.AddComponent<MeshFilter>();
                 filter.sharedMesh = mesh;
                 var renderer = go.AddComponent<MeshRenderer>();
-                renderer.sharedMaterial = bladeMat;
-                renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
-                go.transform.localScale = tailRotorLayout
-                    ? new Vector3(0.6f, chord, radius)
-                    : new Vector3(chord, 0.6f, radius);
+                Dress(renderer, bladeMat);
+                go.transform.localScale = new Vector3(chord, chord, radius);
             }
         }
 

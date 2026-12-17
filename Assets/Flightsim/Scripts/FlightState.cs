@@ -43,9 +43,13 @@ namespace LogisticCaptain
         [System.NonSerialized] public float tailRotorCommand;  // -1..1
         [System.NonSerialized] public float fuelKg;
         [System.NonSerialized] public bool engineOn;
-        [System.NonSerialized] public string sasModeName = "ATT";
-        [System.NonSerialized] public bool sasOff;
-        [System.NonSerialized] public bool yawAssist;            // heading hold and turn coordination in yaw
+
+        // ---- Pilot input and flight assists ----
+        [System.NonSerialized] public float collectiveInput;     // -1..1, 0 = neutral
+        [System.NonSerialized] public float cyclicPitch;         // -1..1, + = nose down
+        [System.NonSerialized] public float cyclicRoll;          // -1..1, + = right
+        [System.NonSerialized] public bool stability, autoHover, envelope, turnCoordination;
+        public bool AllAssistsOff => !stability && !autoHover && !envelope && !turnCoordination;
 
         // ---- Environment ----
         [System.NonSerialized] public Vector3 windAtCraft;     // m/s, world
@@ -64,6 +68,7 @@ namespace LogisticCaptain
         public event System.Action<float> OnLanded;            // touchdown closing speed, m/s
         public event System.Action OnEngineFailure;
         public event System.Action OnRestart;
+        public event System.Action OnRespawn;                  // put back at a checkpoint
 
         private void Awake()
         {
@@ -90,5 +95,6 @@ namespace LogisticCaptain
         public void NotifyLanded(float closingSpeed) => OnLanded?.Invoke(closingSpeed);
         public void NotifyEngineFailure() => OnEngineFailure?.Invoke();
         public void NotifyRestart() => OnRestart?.Invoke();
+        public void NotifyRespawn() => OnRespawn?.Invoke();
     }
 }

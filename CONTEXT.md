@@ -1,23 +1,26 @@
 # Logistic Captain: project notes
 
 Unity 6000.3.0f1 (HDRP) helicopter sim, TrackMania style: each level is a JSON file
-(see `LEVELS.md`). Start on pad A, lift off (clock starts), fly the gates, land on pad B without
+(see `LEVELS.md`). 3-2-1-GO on pad A (the clock starts for everyone), fly the gates, land on pad B without
 crashing. Fastest runs are saved as ghosts that race you. Open `Assets/Flightsim/FlightTest.unity` and press Play.
 
 ## Controls
-W/S cyclic fwd/back, A/D cyclic left/right, Q/E pedals, Shift/Ctrl collective,
-mouse wheel fine collective, T SAS mode (attitude hold / rate command / off),
-Y SAS off (manual, no stability augmentation), 8 yaw assist on/off,
-K engine on/off (shut down in flight to practise autorotation), R restart level,
-N / B next / previous level, H help, Esc or P pause menu (settings, level select, best times).
-Gamepad: left stick cyclic, right stick X pedals, triggers collective, Y SAS mode, Start restart.
-Joystick (Extreme 3D Pro): stick cyclic, twist pedals, throttle flap collective (push forward = down),
-hat collective, trigger (button 3) SAS mode cycle, side button (button 4) engine, button 7 SAS off.
+Modelled on WARDOGS. Standard layout: Shift/Ctrl collective (springs back to neutral = hover power),
+W/S nose down/up, A/D roll, Q/E yaw, mouse = pitch and roll, Left Alt free look, C camera.
+Mouse Pilot layout (menu): W/S collective, A/D yaw, mouse or arrows cyclic.
+Z all flight assists off/on (Elite style), T Auto-Hover, 8 Turn Coordination, Y all assists off, K engine.
+Enter last checkpoint (twice: standing), R or Delete restart, G ghosts, N / B level, H help, U HUD,
+Esc or P menu (layout, mouse, the four assists, ghosts, levels).
+Gamepad: left stick cyclic, right stick X yaw, triggers collective, Y Auto-Hover, X assists, B respawn,
+Select camera, Start restart.
+Joystick (Extreme 3D Pro): stick cyclic, twist yaw, throttle flap collective (centre = neutral, pull back =
+climb), hat collective, button 3 Auto-Hover, button 4 engine, button 7 all assists off.
 
 ## Architecture (`Assets/Flightsim/Scripts`, namespace `LogisticCaptain`)
 - `Controls/HelicopterFlightModel`: self-contained 6-DOF sim (sub-stepped semi-implicit Euler).
   Rotor thrust at the hub along the tilted disk, torque-balance rotor RPM (autorotation falls
-  out naturally), tail rotor / fin / stabilizer, SAS, skid gear with static friction,
+  out naturally), tail rotor / fin / stabilizer, flight assists (Stability = rate command with attitude
+  hold, Auto-Hover, Envelope Limits, Turn Coordination), sprung collective, checkpoint respawn, skid gear with static friction,
   crash detection. Unity physics is not used; the Rigidbody is kinematic and the transform is
   interpolated between fixed ticks.
 - `HelicopterConfig`: all tunables. One instance, owned by `FlightState.config`.
@@ -36,6 +39,11 @@ hat collective, trigger (button 3) SAS mode cycle, side button (button 4) engine
   (persistentDataPath/Levels), `LevelBuilder` (pads, gates, obstacle visuals), `GateMarker`,
   `ObstacleWorld` (analytic obstacle collision queried by the flight model), `Ghost.cs`
   (GhostData file format, GhostStorage, GhostRecorder, GhostPlayer).
+- `Brand` (colours, time formats), `Graphics/BrandMark` (the pH emblem as a mesh, generated from the official
+  SVG), `UiKit` (shared UI factory), `FlightSettings` (player options in PlayerPrefs).
+- The race clock counts physics ticks in `MissionManager.FixedUpdate` (order 150, after the flight model).
+  Ghost samples, gate splits and gusts all use it, so timing does not depend on frame rate.
+- Bump `GhostStorage.RulesVersion` when a physics or clock change makes old times unfair.
 - `MissionManager`: loads a level (builds terrain from its settings, pads, gates, obstacles),
   runs the clock, gates, finish detection, medals, personal bests, ghost splits.
   `TerrainGenerator.buildOnAwake` is off in the scene; the mission builds the terrain.
@@ -58,6 +66,20 @@ with normal maps, post stack with bloom on the nav lights — plus a quality pas
 pipeline asset (SSR + transparent SSR, 4X MSAA, volumetric clouds/volumetrics on), adding SSAO and
 ACES + colour-curve grading, and bumping texture/mesh/splat resolutions (skin 2048 px, terrain
 splats 1024, fuselage lathes 48 segments, blade 8-pt airfoil × 18 sections).
+
+### Race, ghosts, WARDOGS controls, primalHORSE look (Dec 2026) - NOT YET RUN IN UNITY
+Built on top of the landscape below, again without a Unity editor: the scripts were compiled as C# 9 against
+hand-written stand-ins for the Unity API and the real game code was run on them. An autopilot flew all four
+levels through `FlightControls`. Not covered: HDRP rendering, real input devices, the Input System at runtime.
+
+- Ghosts: your best plus up to four rivals at once, name tags, colours, fade when close, splits and a live gap.
+- Fixed on the way: pause menu buttons had no EventSystem and the level list showed no names; a best time
+  whose ghost file was lost never got a new ghost; a level updated on launch was played in its old version,
+  orphaning that session's ghost; gusts followed the wall clock, so no two runs had the same air; fuselage,
+  canopy, fin and blades were wound inside out, blades started half a radius from the hub, the boom
+  tapered backwards.
+- Handling measured in that harness: about 300 km/h level cruise, 310 to 100 km/h in about 8 s, hover hands off.
+- `Resources/GhostMaterial.mat` exists so builds keep the transparent HDRP/Unlit variant.
 
 ### Red Feather Lakes landscape (Dec 2026) - NOT YET RUN IN UNITY
 Built without access to a Unity editor. The scripts were type-checked as C# 9 against hand-written
@@ -90,8 +112,9 @@ terrain, meshes, textures and placement, but not HDRP lighting, clouds or frame 
 - Fly all four levels: the First Flight ridge, the span and gap in Under the Bridge.
 - Player builds: landscape materials are created at runtime, so their HDRP shader variants may be
   stripped. Test a build early; the fix is to ship them as material assets.
-- Tune feel in play (SAS gains, tail authority, gear damping) via the FlightState config.
-- Medal times in `BuiltInLevels` are placeholders: fly each level and set real ones.
-- Ghost is opaque unlit cyan; gate crossing tests the CG only; obstacles need >= 3 m thickness.
+- Check in play: ghost transparency, emblem on pads and doors, mouse feel, menu clicks.
+- Tune feel in play via the FlightState config (`pitchRateMaxDeg`, `rollRateMaxDeg`, `envelope*`, `hoverAssist*`).
+- Medal times come from the autopilot. Fly each level and set `authorTime`.
+- Gate crossing tests the CG only; obstacles need >= 3 m thickness.
 - In-game level editor, online ghost sharing, audio (rotor, engine), pad lights.
 - Clean up: `Assets/_Recovery/` (editor crash recovery scenes) and `Packages/manifest.json.bak-ai-conflict`.

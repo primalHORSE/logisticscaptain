@@ -15,8 +15,12 @@ namespace LogisticCaptain
     ///    into autorotation (descent drives the rotor, a flare recovers RPM).
     ///  - Tail: tail rotor against main-rotor torque, vertical fin and horizontal
     ///    stabilizer applied as forces at their arms.
-    ///  - SAS: attitude hold (stick commands attitude, hover assist, heading hold,
-    ///    turn coordination) or rate command (stick commands rotation rate).
+    ///  - Flight assists, named and behaving as in WARDOGS: Stability (the stick
+    ///    commands a rotation rate and the attitude stays where you leave it),
+    ///    Auto-Hover (hands off, the craft returns to a hover), Envelope Limits
+    ///    (caps pitch, bank and sink rate) and Turn Coordination (yaws into banked
+    ///    turns). The collective is sprung: neutral holds height, up climbs, down sinks.
+    ///    Like flight assist in Elite Dangerous, one key turns the whole lot off.
     ///  - Skid gear: four spring/damper contact points on the sampled terrain with
     ///    static/kinetic friction, so the craft parks on slopes and can run on.
     ///  - Crash detection: hard touchdown, rollover, airframe or blade strike.
@@ -30,7 +34,6 @@ namespace LogisticCaptain
     public class HelicopterFlightModel : MonoBehaviour
     {
         public enum FlightPhase { Grounded, Airborne, Crashed }
-        public enum SasMode { AttitudeHold, RateCommand, Off }
 
         [Header("References")]
         public FlightState state;
@@ -38,13 +41,22 @@ namespace LogisticCaptain
         [Header("Simulation")]
         [Range(1, 16)] public int physicsSubsteps = 8;
         public bool simEnabled = true;
-        public SasMode sasMode = SasMode.AttitudeHold;
 
         // Pilot commands, written by FlightControls (or an autopilot).
-        [System.NonSerialized] public float collectiveCmd;   // 0..1
+        [System.NonSerialized] public float collectiveCmd;   // -1..1, 0 = neutral (hover power), + = climb
         [System.NonSerialized] public float cyclicPitchCmd;  // +1 = stick forward (nose down)
         [System.NonSerialized] public float cyclicRollCmd;   // +1 = stick right
         [System.NonSerialized] public float pedalCmd;        // +1 = right pedal (nose right)
+
+        /// <summary>Master switch for all four assists (Elite calls this flight assist).</summary>
+        [System.NonSerialized] public bool assistsOn = true;
+        public bool Stability => assistsOn && FlightSettings.StabilityAssist;
+        public bool AutoHover => assistsOn && FlightSettings.AutoHoverAssist;
+        public bool Envelope => assistsOn && FlightSettings.EnvelopeLimits;
+        public bool TurnCoordination => assistsOn && FlightSettings.TurnCoordination;
+
+        /// <summary>While true the craft is frozen in place with the rotor at flight RPM (start countdown).</summary>
+        [System.NonSerialized] public bool held;
 
         public FlightPhase Phase { get; private set; } = FlightPhase.Grounded;
         public Vector3 Velocity => vel;
@@ -68,11 +80,12 @@ namespace LogisticCaptain
         private float tailCommand;      // -1..1
         private bool engineRequested = true;
 
-        // SAS integrators
+        // Stability assist: the attitude it is holding, and its trim integrators.
+        private float targetPitch, targetBank;   // rad, + = nose down / right wing down
         private float sasIntPitch, sasIntRoll, sasIntYaw;
-
-        // Yaw assist (heading hold + turn coordination), toggled from the pilot seat.
-        private bool yawAssistEnabled = true;
+        private float handsOffTime;              // s since the pilot last asked for anything
+        private float leverPos;                  // 0..1, the collective actually applied
+        private float simTime;                   // s since the restart; drives gusts so every attempt gets the same air
 
         // Ground contact. Sized with the config whenever it is picked up so Step can
         // never index past the arrays, whatever the gearPoints count is at the time.
@@ -116,7 +129,7 @@ namespace LogisticCaptain
             if (MissionManager.Instance == null) Restart();
         }
 
-        /// <summary>Puts the craft back on the origin pad: rotor stopped, engine starting.</summary>
+        /// <summary>Puts the craft back on the origin pad, rotor at flight RPM and ready to go.</summary>
         public void Restart()
         {
             cfg = state.config;
@@ -133,13 +146,9 @@ namespace LogisticCaptain
             prevRot = rot;
             transform.SetPositionAndRotation(pos, rot);
 
-            rotorOmega = 0f;
-            rotorTarget = 0f;
-            engineTorque = 0f;
-            diskA1 = diskB1 = 0f;
-            tailCommand = 0f;
-            sasIntPitch = sasIntRoll = sasIntYaw = 0f;
-            yawAssistEnabled = true;
+            SpinUpInstantly();
+            ResetControlLaws();
+            simTime = 0f;
             collectiveCmd = cyclicPitchCmd = cyclicRollCmd = pedalCmd = 0f;
             engineRequested = true;
 
@@ -168,22 +177,76 @@ namespace LogisticCaptain
             engineRequested = !engineRequested;
         }
 
-        public void ToggleSasMode()
+        private void SpinUpInstantly()
         {
-            // Off -> attitude hold -> rate command -> off.
-            sasMode = sasMode switch
-            {
-                SasMode.AttitudeHold => SasMode.RateCommand,
-                SasMode.RateCommand => SasMode.Off,
-                _ => SasMode.AttitudeHold,
-            };
-            sasIntPitch = sasIntRoll = 0f;
+            rotorOmega = rotorTarget = cfg.RotorOmegaNominal;
+            engineTorque = 0f;
         }
 
-        public void ToggleYawAssist()
+        private void ResetControlLaws()
         {
-            yawAssistEnabled = !yawAssistEnabled;
-            sasIntYaw = 0f;
+            diskA1 = diskB1 = 0f;
+            tailCommand = 0f;
+            sasIntPitch = sasIntRoll = sasIntYaw = 0f;
+            handsOffTime = 0f;
+            leverPos = 0f;
+            targetPitch = Mathf.Asin(Mathf.Clamp(-(rot * Vector3.forward).y, -1f, 1f));
+            targetBank = Mathf.Atan2(-(rot * Vector3.right).y, (rot * Vector3.up).y);
+        }
+
+        // ============================= CHECKPOINT RESPAWN =============================
+
+        /// <summary>Everything needed to carry on from a checkpoint.</summary>
+        public struct Snapshot
+        {
+            public Vector3 pos, vel, omega;
+            public Quaternion rot;
+            public float lever, targetPitch, targetBank, diskA1, diskB1, engineTorque;
+        }
+
+        public Snapshot Capture() => new Snapshot
+        {
+            pos = pos, vel = vel, omega = omega, rot = rot, lever = leverPos,
+            targetPitch = targetPitch, targetBank = targetBank,
+            diskA1 = diskA1, diskB1 = diskB1, engineTorque = engineTorque,
+        };
+
+        /// <summary>
+        /// Puts the craft back at a checkpoint. Flying: exactly as it crossed, speed
+        /// included. Standing: level and stationary at <paramref name="standAt"/>.
+        /// </summary>
+        public void Respawn(Snapshot s, bool standing, Vector3 standAt)
+        {
+            Vector3 flat = Vector3.ProjectOnPlane(s.rot * Vector3.forward, Vector3.up);
+            pos = standing ? standAt : s.pos;
+            rot = standing && flat.sqrMagnitude > 1e-4f ? Quaternion.LookRotation(flat.normalized, Vector3.up) : s.rot;
+            vel = standing ? Vector3.zero : s.vel;
+            omega = standing ? Vector3.zero : s.omega;
+            prevPos = pos;
+            prevRot = rot;
+            velAtTickStart = vel;
+            transform.SetPositionAndRotation(pos, rot);
+
+            SpinUpInstantly();
+            ResetControlLaws();
+            leverPos = standing ? cfg.HoverCollective(cfg.DensityAt(pos.y) / cfg.airDensitySeaLevel) : s.lever;
+            if (!standing)
+            {
+                targetPitch = s.targetPitch; targetBank = s.targetBank;
+                diskA1 = s.diskA1; diskB1 = s.diskB1; engineTorque = s.engineTorque;
+            }
+
+            for (int i = 0; i < gearGripped.Length; i++) gearGripped[i] = false;
+            contactCount = 0;
+            groundTime = 0f;
+            airTime = 1f;
+            Phase = FlightPhase.Airborne;
+            engineRequested = true;
+            state.engineOn = true;
+            state.crashed = false;
+            state.crashReason = "";
+            PublishState(Time.fixedDeltaTime);
+            state.NotifyRespawn();
         }
 
         /// <summary>(Re)sizes the per-gear-point arrays to match the live config.
@@ -215,8 +278,16 @@ namespace LogisticCaptain
                 return;
             }
 
+            if (held)
+            {
+                SpinUpInstantly();
+                PublishState(tick);
+                return;
+            }
+
+            simTime += tick;
             float turb = 0f;
-            wind = WindSampler.Instance != null ? WindSampler.Instance.GetWind(pos, out turb) : Vector3.zero;
+            wind = WindSampler.Instance != null ? WindSampler.Instance.GetWind(pos, simTime, out turb) : Vector3.zero;
             state.windAtCraft = wind;
             state.turbulence = turb;
 
@@ -274,8 +345,11 @@ namespace LogisticCaptain
                 uP = cycP * 0.35f;
                 uR = cycR * 0.35f;
                 sasIntPitch = sasIntRoll = 0f;
+                targetPitch = pitchDown;
+                targetBank = bankRight;
+                handsOffTime = 0f;
             }
-            else if (sasMode == SasMode.Off)
+            else if (!Stability)
             {
                 // No augmentation: the stick moves the swashplate directly.
                 // Only the rotor's own flapback remains, exactly like a real
@@ -283,44 +357,13 @@ namespace LogisticCaptain
                 uP = cycP;
                 uR = cycR;
                 sasIntPitch = sasIntRoll = 0f;
-            }
-            else if (sasMode == SasMode.AttitudeHold)
-            {
-                float targetPitch = cycP * cfg.sasMaxPitchDeg * Mathf.Deg2Rad;
-                float targetBank = cycR * cfg.sasMaxBankDeg * Mathf.Deg2Rad;
-                if (cfg.hoverAssist)
-                {
-                    // Stick centred and slow: lean against ground-relative drift so the
-                    // craft settles into a hover instead of sliding away.
-                    Vector3 flatFwd = new Vector3(fwd.x, 0f, fwd.z);
-                    if (flatFwd.sqrMagnitude > 1e-6f)
-                    {
-                        flatFwd.Normalize();
-                        Vector3 flatRight = new Vector3(flatFwd.z, 0f, -flatFwd.x);
-                        float gF = Vector3.Dot(vel, flatFwd);
-                        float gR = Vector3.Dot(vel, flatRight);
-                        float gs = Mathf.Sqrt(gF * gF + gR * gR);
-                        float stick = Mathf.Max(Mathf.Abs(cycP), Mathf.Abs(cycR));
-                        float assist = (1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.05f, 0.3f, stick)))
-                                * (1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(10f, 18f, gs)));
-                        float lim = cfg.hoverAssistMaxDeg * Mathf.Deg2Rad;
-                        float kv = cfg.hoverAssistDegPerMs * Mathf.Deg2Rad;
-                        targetPitch += assist * Mathf.Clamp(-kv * gF, -lim, lim);
-                        targetBank += assist * Mathf.Clamp(-kv * gR, -lim, lim);
-                    }
-                }
-                float eP = targetPitch - pitchDown;
-                float eR = targetBank - bankRight;
-                sasIntPitch = Mathf.Clamp(sasIntPitch + eP * cfg.sasIntegralGain * dt, -0.6f, 0.6f);
-                sasIntRoll = Mathf.Clamp(sasIntRoll + eR * cfg.sasIntegralGain * dt, -0.6f, 0.6f);
-                uP = cfg.sasAttitudeGain * eP + sasIntPitch - cfg.sasRateGain * wL.x;
-                uR = cfg.sasAttitudeGain * eR + sasIntRoll + cfg.sasRateGain * wL.z;
+                targetPitch = pitchDown;
+                targetBank = bankRight;
+                handsOffTime = 0f;
             }
             else
             {
-                // Rate command: stick asks for a rotation rate, nothing levels the craft.
-                uP = cfg.sasRateGain * (cycP * cfg.rateCommandMax - wL.x) + cycP * 0.25f;
-                uR = cfg.sasRateGain * (cycR * cfg.rateCommandMax + wL.z) + cycR * 0.25f;
+                StabilityAssist(dt, cycP, cycR, pitchDown, bankRight, wL, fwd, out uP, out uR);
             }
             uP = Mathf.Clamp(uP, -1f, 1f);
             uR = Mathf.Clamp(uR, -1f, 1f);
@@ -336,14 +379,15 @@ namespace LogisticCaptain
             diskB1 += (b1Target - diskB1) * lag;
 
             // ---------------- Main rotor thrust ----------------
-            float collective = Mathf.Clamp01(collectiveCmd);
+            float collective = CollectiveLever(dt, rhoRatio, hSpeed, up.y, grounded);
             float tMaxRho = cfg.MaxThrustAtDensity(rhoRatio);
             float thrustFrac = cfg.flatPitchThrustFraction + (1f - cfg.flatPitchThrustFraction) * collective;
             float tNominal = thrustFrac * tMaxRho;
             float thrust = tNominal * rpmFrac * rpmFrac;
 
             // Heave damping: flow up through the disk (climb) unloads the blades.
-            thrust -= cfg.heaveDamping * cfg.mass * rpmFrac * vL.y;
+            // Eased off with forward speed, so full nose-down is a fast cruise and not a dive.
+            thrust -= cfg.heaveDamping * cfg.mass * rpmFrac * vL.y / (1f + hSpeed / cfg.heaveDampingFadeSpeed);
 
             // Translational lift: clean air through the disk once moving.
             thrust *= 1f + cfg.translationalLiftBonus * Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(4f, 22f, hSpeed));
@@ -363,6 +407,7 @@ namespace LogisticCaptain
             float sink = Mathf.Max(0f, -vL.y);
             float vrs = Mathf.Clamp01((sink / Mathf.Max(viHover * 1.6f, 3f) - 0.55f) * 1.6f)
                       * Mathf.Clamp01(1f - hSpeed / 12f) * rpm01;
+            if (Envelope) vrs = 0f; // the limiter keeps the sink rate clear of it
             state.vrsIntensity = vrs;
             thrust *= 1f - 0.35f * vrs;
 
@@ -434,15 +479,15 @@ namespace LogisticCaptain
             float pedal = Mathf.Clamp(pedalCmd, -1f, 1f);
             float yawRateCmd = (grounded && rpmFrac < 0.5f) ? 0f : pedal * cfg.sasYawRateMax / (1f + hSpeed / 25f);
             // Turn coordination: in a banked turn at speed the nose must follow the turn.
-            float yawAssist = yawAssistEnabled ? 1f : 0f;
-            float coordinated = yawAssist * Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 18f, hSpeed))
+            float yawAssist = Stability ? 1f : 0f;
+            float coordinated = (TurnCoordination ? 1f : 0f) * Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 18f, hSpeed))
                               * cfg.gravity * Mathf.Tan(Mathf.Clamp(bankRight, -1f, 1f)) / Mathf.Max(hSpeed, 8f);
             float yawErr = yawRateCmd + coordinated - wL.y;
             float headingHold = yawAssist * (1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 18f, hSpeed)));
             if (grounded) sasIntYaw = 0f;
             else sasIntYaw = Mathf.Clamp(
                 (sasIntYaw + yawErr * cfg.sasYawIntegralGain * dt) * (1f - (1f - headingHold) * dt * 2f), -0.3f, 0.3f);
-            tailCommand = Mathf.Clamp(trim + cfg.sasYawGain * yawErr + sasIntYaw * headingHold + pedal * 0.15f, -1f, 1f);
+            tailCommand = Mathf.Clamp(trim + cfg.sasYawGain * (Stability ? 1f : 0.35f) * yawErr + sasIntYaw * headingHold + pedal * 0.15f, -1f, 1f);
             torqueL.y += -shaftTorque + tailCommand * tailAvail * cfg.tailArm;
 
             // ---------------- Fuselage aerodynamics ----------------
@@ -475,7 +520,7 @@ namespace LogisticCaptain
             // Vortex ring buffet.
             if (vrs > 0.01f)
             {
-                float t = Time.time;
+                float t = simTime;
                 forceL += new Vector3(
                     Mathf.PerlinNoise(t * 9.7f, 0.3f) - 0.5f,
                     Mathf.PerlinNoise(t * 7.3f, 10.1f) - 0.5f,
@@ -657,6 +702,98 @@ namespace LogisticCaptain
             state.NotifyCrash(Mathf.Clamp01(severity));
         }
 
+        // ============================= CONTROL LAWS =============================
+
+        /// <summary>
+        /// The sprung collective: turns the pilot's -1..1 input into lever position.
+        /// Neutral gives hover power. With Auto-Hover on, neutral also holds height at
+        /// low speed; at speed a nose-down craft needs a bump of collective, as in WARDOGS.
+        /// </summary>
+        private float CollectiveLever(float dt, float rhoRatio, float hSpeed, float upY, bool grounded)
+        {
+            float input = Mathf.Clamp(collectiveCmd, -1f, 1f);
+            bool neutral = Mathf.Abs(input) < 0.05f;
+            float hover = cfg.HoverCollective(rhoRatio);
+            float target;
+            if (grounded && input < 0.05f)
+            {
+                target = 0f; // sit firmly on the skids
+            }
+            else if (input >= 0f)
+            {
+                target = Mathf.Lerp(hover, 1f, input);
+            }
+            else
+            {
+                float low = Envelope ? hover * cfg.envelopeMinCollective : 0f;
+                target = Mathf.Lerp(hover, low, -input);
+            }
+
+            if (neutral && !grounded && AutoHover)
+            {
+                float slow = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 22f, hSpeed));
+                // Hands off the cyclic as well: braking to a hover should not balloon.
+                slow = Mathf.Max(slow, Mathf.Clamp01((handsOffTime - cfg.hoverAssistDelay) / 0.8f));
+                float tilt = hover * (1f / Mathf.Clamp(upY, 0.6f, 1f) - 1f);
+                target += slow * (Mathf.Clamp(-cfg.heightHoldGain * vel.y, -0.35f, 0.35f) + tilt);
+            }
+            leverPos = Mathf.MoveTowards(leverPos, Mathf.Clamp01(target), cfg.collectiveLeverSpeed * dt);
+            return leverPos;
+        }
+
+        /// <summary>
+        /// Stability assist: the stick moves the attitude being held, at a set rate,
+        /// and releasing it leaves the attitude where it is. Auto-Hover then takes
+        /// over once the pilot has been hands-off for a moment, braking to a hover.
+        /// </summary>
+        private void StabilityAssist(float dt, float stickPitch, float stickRoll, float pitchDown, float bankRight,
+                                     Vector3 wL, Vector3 fwd, out float uP, out float uR)
+        {
+            targetPitch += stickPitch * cfg.pitchRateMaxDeg * Mathf.Deg2Rad * dt;
+            targetBank += stickRoll * cfg.rollRateMaxDeg * Mathf.Deg2Rad * dt;
+
+            bool handsOff = Mathf.Abs(stickPitch) < 0.03f && Mathf.Abs(stickRoll) < 0.03f && Mathf.Abs(collectiveCmd) < 0.05f;
+            handsOffTime = handsOff ? handsOffTime + dt : 0f;
+            if (AutoHover && handsOffTime > cfg.hoverAssistDelay)
+            {
+                Vector3 flatFwd = new Vector3(fwd.x, 0f, fwd.z);
+                if (flatFwd.sqrMagnitude > 1e-6f)
+                {
+                    flatFwd.Normalize();
+                    Vector3 flatRight = new Vector3(flatFwd.z, 0f, -flatFwd.x);
+                    float lim = cfg.hoverAssistMaxDeg * Mathf.Deg2Rad;
+                    float kv = cfg.hoverAssistDegPerMs * Mathf.Deg2Rad;
+                    float ease = Mathf.Clamp01((handsOffTime - cfg.hoverAssistDelay) / 0.8f);
+                    float slew = cfg.hoverAssistSlewDeg * Mathf.Deg2Rad * ease * dt;
+                    targetPitch = Mathf.MoveTowards(targetPitch, Mathf.Clamp(-kv * Vector3.Dot(vel, flatFwd), -lim, lim), slew);
+                    // At speed just level the wings; leaning against sideslip there would start a turn.
+                    float side = Mathf.Clamp(-kv * Vector3.Dot(vel, flatRight), -lim, lim)
+                               * (1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(8f, 20f, Mathf.Abs(Vector3.Dot(vel, flatFwd)))));
+                    targetBank = Mathf.MoveTowards(targetBank, side, slew);
+                }
+            }
+
+            // Without the envelope limiter only the gimbal-lock poses are off limits.
+            float maxPitch = (Envelope ? cfg.envelopePitchDeg : 80f) * Mathf.Deg2Rad;
+            float maxBank = (Envelope ? cfg.envelopeBankDeg : 80f) * Mathf.Deg2Rad;
+            targetPitch = Mathf.Clamp(targetPitch, -maxPitch, maxPitch);
+            targetBank = Mathf.Clamp(targetBank, -maxBank, maxBank);
+            // Never let the held attitude run far ahead of the airframe.
+            const float lead = 25f * Mathf.Deg2Rad;
+            targetPitch = Mathf.Clamp(targetPitch, pitchDown - lead, pitchDown + lead);
+            targetBank = Mathf.Clamp(targetBank, bankRight - lead, bankRight + lead);
+
+            float eP = targetPitch - pitchDown;
+            float eR = targetBank - bankRight;
+            // Trim only near the target: winding up during a big swing would overshoot the limits.
+            // Unwinding is always allowed.
+            const float trimZone = 15f * Mathf.Deg2Rad;
+            if (Mathf.Abs(eP) < trimZone || eP * sasIntPitch < 0f) sasIntPitch = Mathf.Clamp(sasIntPitch + eP * cfg.sasIntegralGain * dt, -0.8f, 0.8f);
+            if (Mathf.Abs(eR) < trimZone || eR * sasIntRoll < 0f) sasIntRoll = Mathf.Clamp(sasIntRoll + eR * cfg.sasIntegralGain * dt, -0.8f, 0.8f);
+            uP = cfg.sasAttitudeGain * eP + sasIntPitch - cfg.sasRateGain * wL.x;
+            uR = cfg.sasAttitudeGain * eR + sasIntRoll + cfg.sasRateGain * wL.z;
+        }
+
         // ============================= HELPERS =============================
 
         private static float GroundHeight(float x, float z)
@@ -696,13 +833,17 @@ namespace LogisticCaptain
             float rpmFrac = rotorOmega / cfg.RotorOmegaNominal;
             state.rotorRPM = rpmFrac * cfg.rotorRPMNominal;
             state.rotorRPMFraction = rpmFrac;
-            state.collective = Mathf.Clamp01(collectiveCmd);
+            state.collective = leverPos;
+            state.collectiveInput = Mathf.Clamp(collectiveCmd, -1f, 1f);
+            state.cyclicPitch = cyclicPitchCmd;
+            state.cyclicRoll = cyclicRollCmd;
             state.diskPitchDeg = diskA1 * Mathf.Rad2Deg;
             state.diskRollDeg = diskB1 * Mathf.Rad2Deg;
             state.tailRotorCommand = tailCommand;
-            state.sasModeName = sasMode == SasMode.AttitudeHold ? "ATT" : (sasMode == SasMode.RateCommand ? "RATE" : "OFF");
-            state.sasOff = sasMode == SasMode.Off;
-            state.yawAssist = yawAssistEnabled;
+            state.stability = Stability;
+            state.autoHover = AutoHover;
+            state.envelope = Envelope;
+            state.turnCoordination = TurnCoordination;
 
             state.grounded = Phase == FlightPhase.Grounded;
             state.inAutorotation = !state.engineOn && Phase == FlightPhase.Airborne;

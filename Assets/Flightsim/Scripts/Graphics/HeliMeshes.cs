@@ -40,8 +40,8 @@ namespace LogisticCaptain.Graphics
                     int i1 = i0 + 1;
                     int i2 = i0 + segments + 1;
                     int i3 = i2 + 1;
-                    tris.Add(i0); tris.Add(i2); tris.Add(i1);
-                    tris.Add(i1); tris.Add(i2); tris.Add(i3);
+                    tris.Add(i0); tris.Add(i1); tris.Add(i2); // clockwise from outside
+                    tris.Add(i1); tris.Add(i3); tris.Add(i2);
                 }
             }
 
@@ -54,25 +54,31 @@ namespace LogisticCaptain.Graphics
             return mesh;
         }
 
-        /// <summary>Rounded cabin fuselage, nose +Z, widest at the doors.</summary>
-        public static Mesh Fuselage()
+        // Fuselage outline, (radius, z) from tail to nose.
+        private static readonly Vector2[] FuselageProfile =
         {
-            // (radius, z) from tail to nose.
-            var profile = new Vector2[]
-            {
-                new Vector2(0.16f, -2.1f),
-                new Vector2(0.5f, -1.5f),
-                new Vector2(0.78f, -0.8f),
-                new Vector2(0.88f, 0.0f),
-                new Vector2(0.86f, 0.7f),
-                new Vector2(0.72f, 1.5f),
-                new Vector2(0.45f, 2.2f),
-                new Vector2(0.12f, 2.6f),
-                new Vector2(0.0f, 2.7f),
-            };
-            var centres = new Vector3[profile.Length];
-            for (int i = 0; i < profile.Length; i++) centres[i] = Vector3.zero;
-            return Lathe(profile, centres, 48);
+            new Vector2(0.16f, -2.1f),
+            new Vector2(0.5f, -1.5f),
+            new Vector2(0.78f, -0.8f),
+            new Vector2(0.88f, 0.0f),
+            new Vector2(0.86f, 0.7f),
+            new Vector2(0.72f, 1.5f),
+            new Vector2(0.45f, 2.2f),
+            new Vector2(0.12f, 2.6f),
+            new Vector2(0.0f, 2.7f),
+        };
+
+        /// <summary>Rounded cabin fuselage, nose +Z, widest at the doors.</summary>
+        public static Mesh Fuselage() => Lathe(FuselageProfile, new Vector3[FuselageProfile.Length], 48);
+
+        /// <summary>Radius of the fuselage skin at a station along its axis.</summary>
+        public static float FuselageRadius(float z)
+        {
+            for (int i = 1; i < FuselageProfile.Length; i++)
+                if (z <= FuselageProfile[i].y)
+                    return Mathf.Lerp(FuselageProfile[i - 1].x, FuselageProfile[i].x,
+                        Mathf.InverseLerp(FuselageProfile[i - 1].y, FuselageProfile[i].y, z));
+            return 0f;
         }
 
         /// <summary>Bubble canopy shell over the nose; slightly larger than the fuselage skin.</summary>
@@ -151,8 +157,8 @@ namespace LogisticCaptain.Graphics
                 // Fan from the first vertex; the profile is convex enough for this.
                 for (int i = 1; i < outline.Length - 1; i++)
                 {
-                    if (flip) { tris.Add(start); tris.Add(start + i + 1); tris.Add(start + i); }
-                    else { tris.Add(start); tris.Add(start + i); tris.Add(start + i + 1); }
+                    if (flip) { tris.Add(start); tris.Add(start + i); tris.Add(start + i + 1); }
+                    else { tris.Add(start); tris.Add(start + i + 1); tris.Add(start + i); }
                 }
             }
             AddSide(-halfThick, false);
@@ -163,8 +169,8 @@ namespace LogisticCaptain.Graphics
             for (int i = 0; i < outline.Length; i++)
             {
                 int j = (i + 1) % outline.Length;
-                tris.Add(a0 + i); tris.Add(a1 + i); tris.Add(a0 + j);
-                tris.Add(a0 + j); tris.Add(a1 + i); tris.Add(a1 + j);
+                tris.Add(a0 + i); tris.Add(a0 + j); tris.Add(a1 + i);
+                tris.Add(a0 + j); tris.Add(a1 + j); tris.Add(a1 + i);
             }
 
             var mesh = new Mesh { name = "Fin" };
@@ -227,8 +233,8 @@ namespace LogisticCaptain.Graphics
                     int i1 = s * ringPts + p2;
                     int i2 = (s + 1) * ringPts + p;
                     int i3 = (s + 1) * ringPts + p2;
-                    tris.Add(i0); tris.Add(i2); tris.Add(i1);
-                    tris.Add(i1); tris.Add(i2); tris.Add(i3);
+                    tris.Add(i0); tris.Add(i1); tris.Add(i2); // clockwise from outside
+                    tris.Add(i1); tris.Add(i3); tris.Add(i2);
                 }
             }
 

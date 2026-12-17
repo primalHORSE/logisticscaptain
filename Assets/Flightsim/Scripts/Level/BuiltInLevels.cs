@@ -6,7 +6,8 @@ namespace LogisticCaptain
     /// <summary>
     /// The levels that ship with the game. On first run they are written out as JSON
     /// into the levels folder, where they can be edited or copied as a starting point.
-    /// Medal times are first guesses; tune them once you have flown each level.
+    /// Gold is about the pace of a clean autopilot run; set authorTime to your own best
+    /// to add the author medal.
     /// </summary>
     public static class BuiltInLevels
     {
@@ -61,7 +62,7 @@ namespace LogisticCaptain
             l.start = new XZ(-75f, 0f);
             l.finish = new XZ(75f, 0f);
             l.startHeadingDeg = 90f;
-            l.bronzeTime = 90f; l.silverTime = 60f; l.goldTime = 40f;
+            l.bronzeTime = 55f; l.silverTime = 40f; l.goldTime = 30f;
 
             LevelTerrain t = l.terrain;
             t.plateRadius = 24f;
@@ -84,7 +85,7 @@ namespace LogisticCaptain
             l.start = new XZ(0f, 0f);
             l.finish = new XZ(1050f, 0f);
             l.startHeadingDeg = 90f;
-            l.bronzeTime = 120f; l.silverTime = 85f; l.goldTime = 65f;
+            l.bronzeTime = 98f; l.silverTime = 78f; l.goldTime = 62f;
 
             LevelTerrain t = l.terrain;
             t.maxHillHeight = 110f;
@@ -108,7 +109,7 @@ namespace LogisticCaptain
             l.start = new XZ(0f, 0f);
             l.finish = new XZ(1000f, 0f);
             l.startHeadingDeg = 90f;
-            l.bronzeTime = 120f; l.silverTime = 90f; l.goldTime = 70f;
+            l.bronzeTime = 80f; l.silverTime = 63f; l.goldTime = 50f;
 
             LevelTerrain t = l.terrain;
             t.maxHillHeight = 110f;
@@ -151,7 +152,7 @@ namespace LogisticCaptain
             l.start = new XZ(0f, 0f);
             l.finish = new XZ(3500f, -3200f);
             l.startHeadingDeg = Heading(l.start, l.finish);
-            l.bronzeTime = 240f; l.silverTime = 180f; l.goldTime = 140f;
+            l.bronzeTime = 155f; l.silverTime = 118f; l.goldTime = 92f;
 
             LevelTerrain t = l.terrain;
             t.heightResolution = 2049;

@@ -6,10 +6,9 @@ namespace LogisticCaptain
     /// <summary>Creates the visible parts of a level (pads, gates, obstacles) and registers obstacle collision.</summary>
     public static class LevelBuilder
     {
-        // Helipad paint: white markings, safety-yellow rim, dark asphalt.
+        // Helipad paint: eggshell rim on dark asphalt.
         private static readonly Color PadAsphalt = new Color(0.16f, 0.16f, 0.17f);
-        private static readonly Color PadWhite = new Color(0.92f, 0.92f, 0.90f);
-        private static readonly Color PadYellow = new Color(0.95f, 0.78f, 0.12f);
+        private static readonly Color PadRim = new Color(0.90f, 0.88f, 0.84f);
 
         public static float GroundAt(float x, float z)
         {
@@ -17,12 +16,12 @@ namespace LogisticCaptain
         }
 
         /// <summary>
-        /// A helipad on the ground: a thin asphalt disc with a painted safety-yellow
-        /// rim and a white "H" with touchdown-circle dots — no beacon column, the
-        /// pads are found by HUD navigation instead. The level's pad colour tints
-        /// the dots so start and destination pads stay tellable apart.
+        /// A helipad on the ground: a thin asphalt disc with an eggshell rim, the pH
+        /// emblem as its "H" and touchdown-circle dots. No beacon column, the pads are
+        /// found by HUD navigation instead. The pad colour tints the emblem and dots:
+        /// turquoise at the start, eggshell at the finish.
         /// </summary>
-        public static Transform CreatePad(string padName, XZ at, float radius, Color padTint, Transform parent)
+        public static Transform CreatePad(string padName, XZ at, float headingDeg, float radius, Color padTint, Transform parent)
         {
             float groundY = GroundAt(at.x, at.z);
 
@@ -35,13 +34,13 @@ namespace LogisticCaptain
 
             float y = groundY + 0.05f; // just above the asphalt so the paint never z-fights
 
-            // Safety-yellow rim near the edge.
+            // Rim near the edge.
             GameObject rim = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
             rim.name = padName + "_Rim";
             rim.transform.SetParent(parent, false);
             rim.transform.position = new Vector3(at.x, y, at.z);
             rim.transform.localScale = new Vector3(radius * 1.76f, 0.005f, radius * 1.76f);
-            Style(rim, PadYellow, false);
+            Style(rim, PadRim, false);
 
             // Inner asphalt so the rim reads as a painted ring, not a full disc.
             GameObject inner = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
@@ -51,14 +50,19 @@ namespace LogisticCaptain
             inner.transform.localScale = new Vector3(radius * 1.56f, 0.005f, radius * 1.56f);
             Style(inner, PadAsphalt, false);
 
-            float paintY = y + 0.01f;
-            float bar = radius * 0.16f;          // width of the H strokes
-            float hHalf = radius * 0.42f;        // half distance between the vertical bars
-            float hLen = radius * 0.84f;         // length of the vertical bars / crossbar
+            float paintY = y + 0.05f; // clear of the asphalt, or the paint flickers from a distance
 
-            AddPaintBox(parent, at, "H_Left",  at.x - hHalf, paintY, bar, hLen);
-            AddPaintBox(parent, at, "H_Right", at.x + hHalf, paintY, bar, hLen);
-            AddPaintBox(parent, at, "H_Cross", at.x,         paintY, hHalf * 2f - bar, bar);
+            // The H of this helipad is the primalHORSE emblem, laid flat and readable
+            // when you arrive along the pad's heading.
+            var emblem = new GameObject(padName + "_Emblem");
+            emblem.transform.SetParent(parent, false);
+            emblem.transform.position = new Vector3(at.x, paintY, at.z);
+            emblem.transform.rotation = Quaternion.Euler(90f, headingDeg, 0f);
+            emblem.transform.localScale = Vector3.one * (radius * 1.05f);
+            emblem.AddComponent<MeshFilter>().sharedMesh = BrandMark.CreateMesh();
+            var emblemRenderer = emblem.AddComponent<MeshRenderer>();
+            emblemRenderer.sharedMaterial = MaterialUtil.Create(padTint);
+            emblemRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
 
             // Touchdown-circle dots around the paint.
             const int dots = 8;
@@ -74,16 +78,6 @@ namespace LogisticCaptain
                 Style(dot, padTint, false);
             }
             return pad.transform;
-        }
-
-        private static void AddPaintBox(Transform parent, XZ at, string name, float cx, float cy, float widthX, float lengthZ)
-        {
-            GameObject bar = GameObject.CreatePrimitive(PrimitiveType.Cube);
-            bar.name = name;
-            bar.transform.SetParent(parent, false);
-            bar.transform.position = new Vector3(cx, cy, at.z);
-            bar.transform.localScale = new Vector3(widthX, 0.008f, lengthZ);
-            Style(bar, PadWhite, false);
         }
 
         public static GateMarker CreateGate(GateDef def, int index, Transform parent)

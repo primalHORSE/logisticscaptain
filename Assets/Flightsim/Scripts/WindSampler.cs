@@ -24,9 +24,12 @@ namespace LogisticCaptain
         private void Awake() => Instance = this;
         private void OnDestroy() { if (Instance == this) Instance = null; }
 
-        public Vector3 GetWind(Vector3 pos, out float turbulenceOut)
+        /// <summary>
+        /// Wind at a point, t seconds into the attempt. The time comes from the run, not
+        /// the wall clock, so every attempt (and every ghost) flies in the same gusts.
+        /// </summary>
+        public Vector3 GetWind(Vector3 pos, float t, out float turbulenceOut)
         {
-            float t = Time.time;
 
             // Altitude shear (power-law profile, capped for sanity)
             float groundH = TerrainGnd(pos);
@@ -63,12 +66,6 @@ namespace LogisticCaptain
         private float TerrainGnd(Vector3 pos)
         {
             return TerrainSampler.Instance != null ? TerrainSampler.Instance.SampleHeight(pos.x, pos.z) : 0f;
-        }
-
-        /// <summary>Convenience: wind relative to a moving craft.</summary>
-        public Vector3 GetWindAt(Vector3 pos, Vector3 craftVelocity)
-        {
-            return GetWind(pos, out _) - craftVelocity;
         }
     }
 }

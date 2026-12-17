@@ -5,23 +5,25 @@ namespace LogisticCaptain
 {
     /// <summary>
     /// Runs a level: builds the world from a <see cref="LevelDefinition"/>, then judges
-    /// the run, TrackMania style. Start on pad A, lift off (the clock starts), fly the
-    /// gates in order, and come to rest on pad B. Crashing, or running out of time,
-    /// ends the attempt. Finishing earns a medal and, if it is your best, records a
-    /// ghost that races you next time.
+    /// the run, TrackMania style. Countdown on pad A, GO (the clock starts for you and
+    /// every ghost at once), fly the gates in order, and come to rest on pad B. Each
+    /// gate is a checkpoint you can respawn at while the clock keeps running. Finishing
+    /// earns a medal and, if it is your best, records a ghost that races you next time.
+    ///
+    /// The race clock counts physics ticks, so timing, gate splits and ghost samples
+    /// are exact and do not depend on the frame rate.
     /// </summary>
+    [DefaultExecutionOrder(150)] // after the flight model has stepped
     public class MissionManager : MonoBehaviour
     {
-        public enum MissionStatus { Preparing, InFlight, Crashed, Failed, Complete }
+        public enum MissionStatus { Countdown, InFlight, Crashed, Failed, Complete }
 
         public static MissionManager Instance { get; private set; }
 
         [Header("Look")]
         public float padRadius = 14f;
-        public Color padColorStart = new Color(0.1f, 0.8f, 0.2f, 1f);
-        public Color padColorDest = new Color(1f, 0.85f, 0.1f, 1f);
-        [Tooltip("Legacy: height of the old destination beacon column. No beacon is spawned any more.")]
-        public float beaconHeight = 250f;
+        public Color padColorStart = new Color(0.25f, 0.79f, 0.82f, 1f);
+        public Color padColorDest = new Color(0.97f, 0.96f, 0.94f, 1f);
 
         [Header("Arrival")]
         [Tooltip("Seconds the craft must sit still on the finish pad before the run counts.")]
@@ -29,8 +31,12 @@ namespace LogisticCaptain
         [Tooltip("Ground speed (m/s) below which the craft counts as stopped.")]
         public float settleSpeed = 0.5f;
 
-        [Header("Ghost")]
-        public bool ghostEnabled = true;
+        [Header("Start")]
+        [Tooltip("Seconds for each of the 3 - 2 - 1 beats.")]
+        public float countdownBeat = 0.6f;
+
+        private const int MaxRivals = 4;
+        private const float StandingRespawnWindow = 2f; // s: a second press within this stands you still
 
         private const string LastLevelKey = "lc_last_level";
 
@@ -44,12 +50,20 @@ namespace LogisticCaptain
         public float arrivalRadius => Level != null ? Level.finishRadius : 30f;
 
         // ---- Run state ----
-        public MissionStatus status { get; private set; } = MissionStatus.Preparing;
+        public MissionStatus status { get; private set; } = MissionStatus.Countdown;
         public string failReason { get; private set; } = "";
         public float elapsed { get; private set; }
+        /// <summary>3, 2, 1 during the countdown, then 0.</summary>
+        public int countdownNumber { get; private set; }
+        public int respawns { get; private set; }
+        public bool CanRespawn => GatesPassed > 0 && (status == MissionStatus.InFlight || status == MissionStatus.Crashed);
+        /// <summary>Race time of the frame being drawn (the craft is drawn between two ticks).</summary>
+        public float RenderTime => Mathf.Max(0f, raceTicks * Time.fixedDeltaTime - Time.fixedDeltaTime + Mathf.Clamp(Time.time - Time.fixedTime, 0f, Time.fixedDeltaTime));
         public float finishTime { get; private set; }
         public Medal earnedMedal { get; private set; }
         public bool newPersonalBest { get; private set; }
+        public float previousBest { get; private set; } = float.MaxValue;
+        public bool ghostSaved { get; private set; }
         public float lastTouchdownSpeed { get; private set; }
         public bool lastLandingHard { get; private set; }
 
@@ -63,10 +77,14 @@ namespace LogisticCaptain
 
         // ---- Records ----
         public float bestTimeSec { get; private set; } = float.MaxValue;   // your personal best on this level
-        public float ghostTime => ghostPlayer != null && ghostPlayer.Data != null ? ghostPlayer.Data.finishTime : -1f;
-        public string ghostName => ghostPlayer != null && ghostPlayer.Data != null ? ghostPlayer.Data.playerName : "";
+        public IReadOnlyList<GhostRacer> Ghosts => ghostPlayer.Racers;
+        /// <summary>The run your splits are measured against: your own best, else the fastest rival.</summary>
+        public GhostData Reference { get; private set; }
+        /// <summary>Live gap to the reference in seconds (+ = behind), valid while hasLiveGap.</summary>
+        public float liveGap { get; private set; }
+        public bool hasLiveGap { get; private set; }
         public bool hasSplit { get; private set; }
-        public float splitDelta { get; private set; }   // seconds versus the ghost at the last gate (+ = behind)
+        public float splitDelta { get; private set; }   // seconds versus the reference at the last gate (+ = behind)
         public float splitAge { get; private set; }
 
         private readonly List<LevelDefinition> levels = new List<LevelDefinition>();
@@ -75,19 +93,26 @@ namespace LogisticCaptain
 
         private FlightState state;
         private HelicopterFlightModel flightModel;
-        private GhostRecorder recorder;
+        private readonly GhostRecorder recorder = new GhostRecorder();
         private GhostPlayer ghostPlayer;
         private Transform levelRoot;
-        private string levelHash = "";
+        private string runKey = "";
         private Vector3 prevCraftPos;
         private float settledFor;
         private float settleStart;
+        private float countdownLeft;
+        private int raceTicks;          // physics ticks since GO
+        private bool clockRunning;
+        private int gapCursor;
+        private HelicopterFlightModel.Snapshot checkpoint;
+        private float lastRespawnTime = float.NegativeInfinity;
+        private bool ownGhostOnFile, ghostsStale;
+        private long ghostFolderStamp;
 
         private void Awake()
         {
             Instance = this;
-            recorder = GetComponent<GhostRecorder>();
-            if (recorder == null) recorder = gameObject.AddComponent<GhostRecorder>();
+            FlightSettings.Load();
             ghostPlayer = GetComponent<GhostPlayer>();
             if (ghostPlayer == null) ghostPlayer = gameObject.AddComponent<GhostPlayer>();
         }
@@ -127,13 +152,13 @@ namespace LogisticCaptain
         private void DestroyLevelRoot()
         {
             var materials = new List<Material>();
+            foreach (MeshFilter f in levelRoot.GetComponentsInChildren<MeshFilter>(true))
+                if (f.sharedMesh != null && (f.sharedMesh.name == "Rock Wall" || f.sharedMesh.name == "Horseshoe" || f.sharedMesh.name == "pH emblem")) Destroy(f.sharedMesh);
             foreach (Renderer r in levelRoot.GetComponentsInChildren<Renderer>(true))
             {
                 Material m = r.sharedMaterial;
                 if (m != null && !materials.Contains(m)) materials.Add(m);
             }
-            foreach (MeshFilter f in levelRoot.GetComponentsInChildren<MeshFilter>(true))
-                if (f.sharedMesh != null && f.sharedMesh.name == "Rock Wall") Destroy(f.sharedMesh);
             Destroy(levelRoot.gameObject);
             // Release only materials created at runtime, never assets referenced from the project.
             foreach (Material m in materials)
@@ -156,12 +181,12 @@ namespace LogisticCaptain
             if (levels.Count == 0) return;
             LevelIndex = ((index % levels.Count) + levels.Count) % levels.Count;
             Level = levels[LevelIndex];
-            levelHash = Level.GetContentHash();
+            runKey = GhostStorage.RunKey(Level);
             PlayerPrefs.SetString(LastLevelKey, Level.id);
-            bestTimeSec = PlayerPrefs.HasKey(BestKey()) ? PlayerPrefs.GetFloat(BestKey()) : float.MaxValue;
+            bestTimeSec = GhostStorage.LoadBestTime(Level.id, runKey);
 
             BuildWorld();
-            RefreshGhost();
+            RefreshGhosts();
             Restart();
             Debug.Log($"[Mission] Loaded '{Level.name}' ({Level.id}), {gates.Count} gates, {ObstacleWorld.Count} obstacles.");
         }
@@ -214,8 +239,8 @@ namespace LogisticCaptain
                 generator.BuildTerrain();
             }
 
-            startPad = LevelBuilder.CreatePad("StartPad", Level.start, padRadius, padColorStart, levelRoot);
-            destPad = LevelBuilder.CreatePad("DestPad", Level.finish, padRadius, padColorDest, levelRoot);
+            startPad = LevelBuilder.CreatePad("StartPad", Level.start, Level.startHeadingDeg, padRadius, padColorStart, levelRoot);
+            destPad = LevelBuilder.CreatePad("DestPad", Level.finish, ArrivalHeading(), padRadius, padColorDest, levelRoot);
             LevelBuilder.BuildObstacles(Level, levelRoot);
             for (int i = 0; i < Level.gates.Count; i++)
                 gates.Add(LevelBuilder.CreateGate(Level.gates[i], i, levelRoot));
@@ -223,12 +248,60 @@ namespace LogisticCaptain
             LevelBuilder.SpawnScatter(Level);
         }
 
-        private string BestKey() => "lc_best_" + Level.id + "_" + levelHash;
-
-        private void RefreshGhost()
+        /// <summary>Loads the ghosts the player wants to see and picks the run to compare with.</summary>
+        public void RefreshGhosts()
         {
-            GhostData ghost = ghostEnabled ? GhostStorage.LoadFastest(Level.id, levelHash) : null;
-            ghostPlayer.SetGhost(ghost);
+            if (Level == null) return;
+            GhostMode mode = FlightSettings.Ghosts;
+            GhostData own = GhostStorage.LoadPersonalBest(Level.id, runKey);
+            List<GhostData> rivals = GhostStorage.LoadRivals(Level.id, runKey, MaxRivals);
+            ownGhostOnFile = own != null;
+            ghostFolderStamp = GhostStorage.FolderStamp(Level.id);
+            if (own != null && own.finishTime < bestTimeSec) bestTimeSec = own.finishTime;
+
+            bool ownIsFastest = own != null && (rivals.Count == 0 || own.finishTime <= rivals[0].finishTime);
+            GhostData fastest = ownIsFastest ? own : (rivals.Count > 0 ? rivals[0] : null);
+            // Splits still work with the ghosts hidden, as in TrackMania.
+            Reference = mode == GhostMode.Fastest ? fastest : (own ?? fastest);
+            gapCursor = 0;
+            hasLiveGap = false;
+            ghostsStale = false;
+
+            switch (mode)
+            {
+                case GhostMode.Off: ghostPlayer.SetGhosts(null, null); break;
+                case GhostMode.PersonalBest: ghostPlayer.SetGhosts(own, null); break;
+                case GhostMode.Fastest:
+                    if (ownIsFastest) ghostPlayer.SetGhosts(own, null);
+                    else ghostPlayer.SetGhosts(null, rivals.Count > 0 ? rivals.GetRange(0, 1) : null);
+                    break;
+                default: ghostPlayer.SetGhosts(own, rivals); break;
+            }
+        }
+
+        /// <summary>Picks up ghost files added or removed while the game is running.</summary>
+        public void RefreshGhostsIfFolderChanged()
+        {
+            if (Level != null && GhostStorage.FolderStamp(Level.id) != ghostFolderStamp) RefreshGhosts();
+        }
+
+        public void CycleGhostMode()
+        {
+            FlightSettings.Ghosts = (GhostMode)(((int)FlightSettings.Ghosts + 1) % 4);
+            FlightSettings.Save();
+            RefreshGhosts();
+        }
+
+        /// <summary>Direction of travel onto the finish pad: from the last gate, or from the start.</summary>
+        private float ArrivalHeading()
+        {
+            float fromX = Level.start.x, fromZ = Level.start.z;
+            if (Level.gates.Count > 0)
+            {
+                GateDef last = Level.gates[Level.gates.Count - 1];
+                fromX = last.x; fromZ = last.z;
+            }
+            return Mathf.Atan2(Level.finish.x - fromX, Level.finish.z - fromZ) * Mathf.Rad2Deg;
         }
 
         // ============================= RUN CONTROL =============================
@@ -237,8 +310,18 @@ namespace LogisticCaptain
         public void Restart()
         {
             if (Level == null) return;
+            if (ghostsStale) RefreshGhosts();
             recorder.Cancel();
-            status = MissionStatus.Preparing;
+            status = MissionStatus.Countdown;
+            countdownLeft = countdownBeat * 3f;
+            countdownNumber = 3;
+            raceTicks = 0;
+            clockRunning = false;
+            respawns = 0;
+            lastRespawnTime = float.NegativeInfinity;
+            gapCursor = 0;
+            hasLiveGap = false;
+            ghostSaved = false;
             failReason = "";
             elapsed = 0f;
             finishTime = 0f;
@@ -254,63 +337,104 @@ namespace LogisticCaptain
             RefreshObjective();
 
             if (flightModel == null) flightModel = FindFirstObjectByType<HelicopterFlightModel>();
-            if (flightModel != null) flightModel.Restart();
+            if (flightModel != null)
+            {
+                flightModel.Restart();
+                flightModel.held = true;
+            }
             if (state != null && state.craftRoot != null) prevCraftPos = state.craftRoot.position;
+        }
+
+        /// <summary>Back to the last checkpoint, clock still running. Press again at once to stand still there.</summary>
+        public void Respawn()
+        {
+            if (!CanRespawn)
+            {
+                // Before the first gate the checkpoint is the start pad.
+                if (status != MissionStatus.Countdown) Restart();
+                return;
+            }
+            bool standing = elapsed - lastRespawnTime < StandingRespawnWindow;
+            lastRespawnTime = standing ? float.NegativeInfinity : elapsed;
+            respawns++;
+            settledFor = 0f;
+            flightModel.Respawn(checkpoint, standing, gates[GatesPassed - 1].Center);
+            status = MissionStatus.InFlight;
+            prevCraftPos = flightModel.SimPosition;
+            if (Reference != null && GatesPassed <= Reference.gateTimes.Length)
+                gapCursor = (int)(Reference.gateTimes[GatesPassed - 1] * Reference.sampleRate);
         }
 
         private void Update()
         {
             if (state == null || state.craftRoot == null || Level == null || destPad == null) return;
+            if (hasSplit) splitAge += Time.deltaTime;
 
-            float dt = Time.deltaTime;
             Vector3 craft = state.craftRoot.position;
-            if (hasSplit) splitAge += dt;
-
             distanceToFinish = HorizontalDistance(craft, destPad.position);
             distanceToObjective = HorizontalDistance(craft, currentObjective);
+            // On the grid the ghosts would sit inside the player, so they appear as they pull away.
+            ghostPlayer.Show(RenderTime, true, craft);
+        }
 
-            switch (status)
+        private void FixedUpdate()
+        {
+            if (state == null || flightModel == null || Level == null || destPad == null) return;
+            float dt = Time.fixedDeltaTime;
+
+            if (status == MissionStatus.Countdown)
             {
-                case MissionStatus.Preparing:
-                    // The clock starts once the skids have left the ground.
-                    if (!state.grounded && !state.crashed) StartRun(craft);
-                    break;
-                case MissionStatus.InFlight:
-                    TickRun(craft, dt);
-                    break;
+                countdownLeft -= dt;
+                countdownNumber = Mathf.Clamp(Mathf.CeilToInt(countdownLeft / Mathf.Max(countdownBeat, 0.01f)), 0, 3);
+                if (countdownLeft <= 0f) Go();
+                return;
             }
+            if (!clockRunning) return;
 
-            prevCraftPos = craft;
-            ghostPlayer.Show(elapsed, status != MissionStatus.Preparing, craft);
-        }
+            raceTicks++;
+            // After the finish (or a run that cannot go on) the clock only drives the ghosts.
+            bool racing = status == MissionStatus.InFlight || (status == MissionStatus.Crashed && GatesPassed > 0);
+            if (!racing) return;
 
-        private void StartRun(Vector3 craft)
-        {
-            status = MissionStatus.InFlight;
-            elapsed = 0f;
-            settledFor = 0f;
-            prevCraftPos = craft;
-            recorder.Begin(flightModel, state);
-        }
-
-        private void TickRun(Vector3 craft, float dt)
-        {
-            elapsed += dt;
-
-            if (GatesPassed < gates.Count && gates[GatesPassed].Crossed(prevCraftPos, craft))
-                PassGate();
-
+            elapsed = raceTicks * dt;
+            recorder.Tick(raceTicks, flightModel, state);
             if (Level.timeLimit > 0f && elapsed > Level.timeLimit)
             {
                 Fail("TIME UP");
                 return;
             }
+            if (status == MissionStatus.InFlight) TickRun(flightModel.SimPosition, dt);
+        }
+
+        private void Go()
+        {
+            countdownNumber = 0;
+            status = MissionStatus.InFlight;
+            raceTicks = 0;
+            clockRunning = true;
+            flightModel.held = false;
+            prevCraftPos = flightModel.SimPosition;
+            recorder.Begin(Time.fixedDeltaTime);
+            recorder.Tick(0, flightModel, state);
+        }
+
+        private void TickRun(Vector3 craft, float dt)
+        {
+            if (GatesPassed < gates.Count && gates[GatesPassed].Crossed(prevCraftPos, craft, out float fraction))
+                PassGate(elapsed - dt + fraction * dt);
+            prevCraftPos = craft;
+
+            if (Reference != null)
+            {
+                float there = Reference.TimeNear(craft, ref gapCursor);
+                hasLiveGap = there >= 0f && elapsed > 2f;
+                liveGap = elapsed - there;
+            }
 
             bool resting = state.grounded && !state.crashed
-                        && distanceToFinish <= Level.finishRadius
+                        && HorizontalDistance(craft, destPad.position) <= Level.finishRadius
                         && state.groundSpeed < settleSpeed;
-            bool allGates = GatesPassed >= gates.Count;
-            if (resting && allGates)
+            if (resting && GatesPassed >= gates.Count)
             {
                 if (settledFor <= 0f) settleStart = elapsed; // the moment the craft came to rest
                 settledFor += dt;
@@ -322,16 +446,17 @@ namespace LogisticCaptain
             }
         }
 
-        private void PassGate()
+        private void PassGate(float time)
         {
             int index = GatesPassed;
-            gateTimes.Add(elapsed);
+            gateTimes.Add(time);
             GatesPassed++;
+            checkpoint = flightModel.Capture();
+            lastRespawnTime = float.NegativeInfinity;
 
-            GhostData ghost = ghostPlayer.Data;
-            if (ghost != null && index < ghost.gateTimes.Length)
+            if (Reference != null && index < Reference.gateTimes.Length)
             {
-                splitDelta = elapsed - ghost.gateTimes[index];
+                splitDelta = time - Reference.gateTimes[index];
                 hasSplit = true;
                 splitAge = 0f;
             }
@@ -361,16 +486,20 @@ namespace LogisticCaptain
             finishTime = time;
             earnedMedal = Level.MedalFor(time);
 
-            if (time < bestTimeSec)
+            previousBest = bestTimeSec;
+            newPersonalBest = time < bestTimeSec;
+            if (newPersonalBest)
             {
-                newPersonalBest = true;
                 bestTimeSec = time;
-                PlayerPrefs.SetFloat(BestKey(), time);
-                PlayerPrefs.Save();
-
-                GhostData data = recorder.Finish(Level.id, levelHash, GhostStorage.PlayerName, time, gateTimes);
-                GhostStorage.SavePersonalBest(data);
-                RefreshGhost();
+                GhostStorage.SaveBestTime(Level.id, runKey, time);
+            }
+            // Also keep the run when the best time has no ghost behind it (file lost or deleted).
+            if (newPersonalBest || !ownGhostOnFile)
+            {
+                GhostData data = recorder.Finish(Level.id, runKey, GhostStorage.PlayerName, time, gateTimes, respawns);
+                ghostSaved = GhostStorage.SavePersonalBest(data);
+                ownGhostOnFile |= ghostSaved;
+                ghostsStale = ghostSaved; // raced from the next attempt; this one keeps its opponents
             }
             else
             {
@@ -394,9 +523,10 @@ namespace LogisticCaptain
 
         private void HandleCrash(float severity)
         {
-            if (status == MissionStatus.Complete) return;
+            if (status != MissionStatus.InFlight) return;
+            // With a checkpoint behind you the run is still alive: the clock and the recording go on.
             status = MissionStatus.Crashed;
-            recorder.Cancel();
+            if (GatesPassed == 0) recorder.Cancel();
         }
 
         private static float HorizontalDistance(Vector3 a, Vector3 b)

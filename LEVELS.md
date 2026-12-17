@@ -10,17 +10,18 @@ Unity's `Application.persistentDataPath`:
 |---|---|
 | Levels | `<persistentDataPath>/Levels/*.json` |
 | Ghosts | `<persistentDataPath>/Ghosts/<levelId>/*.ghost` |
-| Personal bests | PlayerPrefs, key `lc_best_<levelId>_<levelHash>` |
+| Personal bests | PlayerPrefs, key `lc_best_<levelId>_<levelHash>-r<rules>` |
 
-Typical `persistentDataPath`: Linux `~/.config/unity3d/<Company>/<Product>`, Windows `%USERPROFILE%\AppData\LocalLow\<Company>\<Product>`. In the Editor, `Application.persistentDataPath` is printed by the `[Mission]` log line, and the built-in levels are written to the Levels folder the first time the game runs with that folder empty. Whenever a built-in level changes in a game update (its content hash changes), the stored copy in your Levels folder is replaced with the new shipped version on start-up; hand-edits to built-in level files are not kept. To regenerate manually, use the MissionManager's context menu **Rewrite Built-in Level Files**.
+Typical `persistentDataPath`: Linux `~/.config/unity3d/<Company>/<Product>`, Windows `%USERPROFILE%\AppData\LocalLow\<Company>\<Product>`. In the Editor, `Application.persistentDataPath` is printed by the `[Mission]` log line, and the built-in levels are written to the Levels folder the first time the game runs with that folder empty. Whenever a stored built-in level differs from the shipped one (medal times included), the stored copy in your Levels folder is replaced with the new shipped version on start-up; hand-edits to built-in level files are not kept, so copy a level under a new `id` to change it. To regenerate manually, use the MissionManager's context menu **Rewrite Built-in Level Files**.
 
 ## The run
 
-1. You start on pad A (green) with the engine spooling. The clock is stopped.
-2. **The clock starts when the skids leave the ground.**
-3. Fly through the gates in order (the yellow ring is next). Gates are discs: any path through the ring counts, in either direction. Levels may have no gates at all — then the terrain itself is the course and you fly straight for pad B.
-4. Land and come to rest on pad B (the painted helipad marked by the HUD navigation) within `finishRadius` after all gates. The finish time is the moment you came to rest; the run is confirmed after `settleTime` (1.5 s) of staying still.
-5. Crash into the ground, an obstacle, a tree trunk in a `solidTrees` level, or the rotor into anything, or exceed `timeLimit`, and the attempt ends. Press `R` to retry.
+1. You start on the turquoise pad with the rotor already at flight speed. 3 - 2 - 1.
+2. **The clock starts at GO**, for you and every ghost.
+3. Fly through the horseshoe gates in order (the turquoise one is next). Any path through the full circle counts, the open heel included, in either direction. Each gate is a checkpoint: your split against your best run flashes up. Levels may have no gates at all; then the terrain itself is the course.
+4. Crashed or off line? `Enter` puts you back at the last gate, flying exactly as you crossed it. Press it again at once to start from a standstill there. The clock keeps running. Before the first gate, `Enter` restarts. `R` always restarts at once.
+5. Land and come to rest on the eggshell pad within `finishRadius` after all gates. The finish time is the moment you came to rest; the run is confirmed after `settleTime` (1.5 s) of staying still.
+6. `timeLimit` ends the attempt, if the level has one.
 
 A better time than your best saves a ghost and shows a medal if you beat a medal time.
 
@@ -78,7 +79,7 @@ A better time than your best saves a ghost and shows a medal if you beat a medal
 * `ridgeBias` x `ridgedMultifractal`: how sharp the crests and how deep the draws are. Low values give rounded hills.
 * `erosionIterations` (default 24, 0 = off): weathering. Rain cuts draws into the slopes and loose soil creeps to about 38 degrees; granite resists both. Deterministic.
 * `masks[]`: designer mask — hand-placed polylines that steer the noise. `type` is `ridge` (raises relief along the line), `pass` (carves a gap through a ridge), or `valley` (cuts a low corridor). `widthMeters` is the full width of the affected band (minimum 10), `strength` a fraction of `maxHillHeight` added or removed (0 to 2), and `points` at least two world X/Z vertices. First Flight uses a ridge between the pads (the climb) and a long range to the south.
-* Pads are painted, not modelled: an asphalt disc with a safety-yellow rim ring, a white "H" and eight touchdown dots. The dots carry the level's pad tint — green on the start pad, yellow on the finish pad — so the two are easy to tell apart from the air. `plateRadius` is the painted radius in metres; the terrain flattening blends out to `plateBlendRadius`.
+* Pads are painted, not modelled: an asphalt disc with an eggshell rim, the primalHORSE pH emblem as the helipad's H, and eight touchdown dots. Emblem and dots are turquoise on the start pad and eggshell on the finish pad. The emblem reads upright as you arrive. `plateRadius` is the flat radius in metres; the terrain flattening blends out to `plateBlendRadius`.
 * Coordinates are `x` east, `z` north. `yawDeg` 0 faces +Z, 90 faces +X.
 * `gates[].altitude` is metres **above the terrain** at the gate. A gate faces `yawDeg`; fly through the ring.
 * `obstacles[]` are drawn as natural rock (weathered stone grey, sunk into the slope):
@@ -93,13 +94,15 @@ Files with errors are skipped with a warning in the Console (`[Levels]`) rather 
 
 ## Ghosts
 
-* Your best run on a level is saved as `Ghosts/<levelId>/pb_<name>.ghost` (name from PlayerPrefs `lc_player_name`, defaulting to your OS user name).
-* The fastest `.ghost` in that folder with a matching level hash is the one that races you (a cyan, opaque copy of the helicopter for now). To race a friend, drop their `.ghost` into the same folder.
-* A ghost only plays on the exact level version it was recorded on: the **level hash** is a checksum of everything that affects play (terrain, wind, start, finish, gates, obstacles, rules), not of the name, author or medal times. Edit the layout and old ghosts are ignored; editing the name or medals does not invalidate them.
-* The format is documented at the top of `Scripts/Level/Ghost.cs`: a small versioned binary with gate split times and a 25 Hz pose track. It stores poses, not control inputs, and nothing in it is signed, so a shared ghost is honour-system until an online service verifies runs.
+* Your best run on a level is saved as `Ghosts/<levelId>/pb_<name>_<version>.ghost` (name from PlayerPrefs `lc_player_name`, defaulting to your OS user name).
+* Your own ghost is turquoise. The four fastest other `.ghost` files in that folder race you too, each in its own colour with a name tag. Ghosts fade out when you get close.
+* To race a friend, drop their `.ghost` into the same folder (menu: **Open ghost folder**). It joins when you close the menu.
+* `G` cycles All / Off / Your best / Fastest. Splits and the live gap are measured against your own best run (in Fastest mode, against the fastest ghost), and keep working with ghosts hidden.
+* A ghost only plays on the exact level version and rules it was recorded on: the key is a checksum of everything that affects play (terrain, wind, start, finish, gates, obstacles, rules) plus `GhostStorage.RulesVersion`. Editing the name or medals does not invalidate ghosts.
+* The format is documented at the top of `Scripts/Level/Ghost.cs`: a small versioned binary with gate split times and a 25 Hz pose track locked to the race clock. It stores poses, not control inputs, and nothing in it is signed, so a shared ghost is honour-system until an online service verifies runs.
 
 ## Ideas for next
 
 * A level editor: place gates and obstacles in the scene and save the JSON.
 * Online leaderboards and ghost download, validated by replaying inputs.
-* Transparent ghosts, per-level weather, cargo or slung loads, fuel limits.
+* Per-level weather, cargo or slung loads, fuel limits.
